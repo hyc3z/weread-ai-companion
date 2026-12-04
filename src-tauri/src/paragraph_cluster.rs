@@ -51,6 +51,10 @@ pub struct ClusterConfig {
     pub min_gutter_width_ratio: f64,
     /// Vertical overlap ratio threshold for merging fragments on the same logical line.
     pub same_line_overlap_ratio: f64,
+    /// Maximum horizontal gap between same-line fragments in multiples of line height.
+    pub same_line_max_gap_mult: f64,
+    /// Maximum height ratio `max(h1, h2) / min(h1, h2)` allowed when merging same-line fragments.
+    pub same_line_max_height_ratio: f64,
     /// Maximum vertical distance (in multiples of median line height) when clicking inter-line gap.
     pub hit_vertical_tolerance_mult: f64,
     /// Gap jump multipliers: `gap > max(gap_jump_mult * G, gap_height_mult * H)`.
@@ -64,6 +68,8 @@ pub struct ClusterConfig {
     pub short_line_right_margin_mult: f64,
     /// Filter tiny bottom-right floating action buttons (`AI`, `听`, etc.).
     pub filter_floating_buttons: bool,
+    /// Filter layout-separated window chrome (narrow edge UI toolbars and sparse top chrome).
+    pub filter_window_chrome: bool,
 }
 
 impl Default for ClusterConfig {
@@ -74,6 +80,8 @@ impl Default for ClusterConfig {
             gutter_max_ratio: 0.65,
             min_gutter_width_ratio: 0.03,
             same_line_overlap_ratio: 0.60,
+            same_line_max_gap_mult: 2.50,
+            same_line_max_height_ratio: 1.50,
             hit_vertical_tolerance_mult: 1.20,
             gap_jump_mult: 1.55,
             gap_height_mult: 0.55,
@@ -81,6 +89,7 @@ impl Default for ClusterConfig {
             first_line_indent_mult: 1.30,
             short_line_right_margin_mult: 2.20,
             filter_floating_buttons: true,
+            filter_window_chrome: true,
         }
     }
 }
@@ -224,7 +233,7 @@ impl PageIndex {
     }
 }
 
-/// Filter empty, invalid, low-confidence, or floating-action-button OCR noise.
+/// Filter empty, invalid, low-confidence, window chrome, or floating-action-button OCR noise.
 pub fn filter_noise_lines(
     raw_lines: &[OcrLine],
     image_width: u32,
@@ -233,28 +242,437 @@ pub fn filter_noise_lines(
 ) -> Vec<OcrLine> {
     let w = image_width as f64;
     let h = image_height as f64;
-    raw_lines
+    let mut lines: Vec<OcrLine> = raw_lines
         .iter()
         .filter(|line| {
             let trimmed = line.text.trim();
-            if trimmed.is_empty() || !line.bbox.is_valid() {
-                return false;
-            }
-            if line.score < config.min_score {
-                return false;
-            }
-            if config.filter_floating_buttons && w > 0.0 && h > 0.0 {
-                let char_count = trimmed.chars().count();
-                let in_bottom_right = line.bbox.x1 > 0.84 * w && line.bbox.y1 > 0.74 * h;
-                let very_narrow = line.bbox.width() < 0.075 * w;
-                if in_bottom_right && very_narrow && char_count <= 2 {
-                    return false;
-                }
-            }
-            true
+            !trimmed.is_empty() && line.bbox.is_valid() && line.score >= config.min_score
         })
         .cloned()
-        .collect()
+        .collect();
+
+    if w <= 0.0 || h <= 0.0 || lines.is_empty() {
+        return lines;
+    }
+
+    let mut effective_right = w;
+    if config.filter_window_chrome {
+        let (without_sidebars, content_right) = strip_side_toolbars(&lines, w, h);
+        lines = without_sidebars;
+        effective_right = content_right;
+    }
+
+    if config.filter_floating_buttons {
+        lines.retain(|line| !is_bottom_right_floating_button(line, effective_right, h));
+    }
+
+    if config.filter_window_chrome {
+        lines = strip_top_chrome(&lines, effective_right, h);
+    }
+
+    lines
+}
+
+fn non_ws_char_count(text: &str) -> usize {
+    text.chars().filter(|c| !c.is_whitespace()).count()
+}
+
+fn is_cjk_ideograph(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2A6DF}'
+    )
+}
+
+fn estimate_body_line_height(lines: &[OcrLine], ref_width: f64) -> f64 {
+    let mut wide_heights: Vec<f64> = lines
+        .iter()
+        .filter(|l| l.bbox.width() >= 0.15 * ref_width)
+        .map(|l| l.bbox.height())
+        .collect();
+    if wide_heights.len() >= 2 {
+        return percentile(&mut wide_heights, 0.50).max(1.0);
+    }
+    let mut all_heights: Vec<f64> = lines.iter().map(|l| l.bbox.height()).collect();
+    percentile(&mut all_heights, 0.50).max(1.0)
+}
+
+/// Merge overlapping 1D `[start, end]` intervals into sorted disjoint bands.
+fn merge_intervals(mut intervals: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    if intervals.is_empty() {
+        return Vec::new();
+    }
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+fn select_body_band_lines(src: &[OcrLine], h: f64) -> Vec<&OcrLine> {
+    let filtered: Vec<&OcrLine> = src.iter().filter(|l| l.bbox.y2 > 0.06 * h).collect();
+    if filtered.len() >= 4 {
+        filtered
+    } else {
+        src.iter().collect()
+    }
+}
+
+/// Detect and strip narrow UI toolbars (e.g. AppBao right sidebar or narrow left icon rail)
+/// separated from the main reading content by a clear vertical blank gutter.
+/// Returns `(filtered_lines, effective_content_right_x)`.
+fn strip_side_toolbars(lines: &[OcrLine], w: f64, h: f64) -> (Vec<OcrLine>, f64) {
+    if lines.len() < 4 || w < 300.0 {
+        return (lines.to_vec(), w);
+    }
+
+    let ref_h = estimate_body_line_height(lines, w);
+    let mut remaining = lines.to_vec();
+    let mut effective_right = w;
+
+    // 1. Peel narrow right-edge UI toolbars inward.
+    loop {
+        let probe = select_body_band_lines(&remaining, h);
+        let bands = merge_intervals(probe.iter().map(|l| (l.bbox.x1, l.bbox.x2)).collect());
+        if bands.len() < 2 {
+            break;
+        }
+        let right_band = bands[bands.len() - 1];
+        let prev_band = bands[bands.len() - 2];
+        let band_w = right_band.1 - right_band.0;
+        let gutter = right_band.0 - prev_band.1;
+
+        let geometry_ok = right_band.0 >= 0.85 * w
+            && right_band.1 >= 0.93 * w
+            && band_w <= 0.10 * w
+            && prev_band.1 >= 0.55 * w
+            && gutter >= (0.02 * w).max(1.5 * ref_h);
+        if !geometry_ok {
+            break;
+        }
+
+        let band_lines: Vec<&OcrLine> = probe
+            .iter()
+            .copied()
+            .filter(|l| l.bbox.x1 >= right_band.0 - 1.0)
+            .collect();
+        let main_lines: Vec<&OcrLine> = probe
+            .iter()
+            .copied()
+            .filter(|l| l.bbox.x2 <= prev_band.1 + 1.0)
+            .collect();
+
+        if !is_edge_toolbar_band(&band_lines, &main_lines, w, ref_h, false) {
+            break;
+        }
+
+        let cut_x = right_band.0 - 2.0;
+        remaining.retain(|l| l.bbox.x1 < cut_x);
+        effective_right = effective_right.min(right_band.0);
+    }
+
+    // 2. Peel narrow left-edge UI icon rails inward (conservative to protect left-page titles).
+    loop {
+        let probe = select_body_band_lines(&remaining, h);
+        let bands = merge_intervals(probe.iter().map(|l| (l.bbox.x1, l.bbox.x2)).collect());
+        if bands.len() < 2 {
+            break;
+        }
+        let left_band = bands[0];
+        let next_band = bands[1];
+        let band_w = left_band.1 - left_band.0;
+        let gutter = next_band.0 - left_band.1;
+
+        let geometry_ok = left_band.0 <= 0.07 * w
+            && left_band.1 <= 0.15 * w
+            && band_w <= 0.10 * w
+            && next_band.0 <= 0.40 * w
+            && gutter >= (0.02 * w).max(1.5 * ref_h);
+        if !geometry_ok {
+            break;
+        }
+
+        let band_lines: Vec<&OcrLine> = probe
+            .iter()
+            .copied()
+            .filter(|l| l.bbox.x2 <= left_band.1 + 1.0)
+            .collect();
+        let main_lines: Vec<&OcrLine> = probe
+            .iter()
+            .copied()
+            .filter(|l| l.bbox.x1 >= next_band.0 - 1.0)
+            .collect();
+
+        if !is_edge_toolbar_band(&band_lines, &main_lines, w, ref_h, true) {
+            break;
+        }
+
+        let cut_x = left_band.1 + 2.0;
+        remaining.retain(|l| l.bbox.x2 > cut_x);
+    }
+
+    (remaining, effective_right)
+}
+
+fn is_edge_toolbar_band(
+    band_lines: &[&OcrLine],
+    main_lines: &[&OcrLine],
+    w: f64,
+    ref_h: f64,
+    is_left_edge: bool,
+) -> bool {
+    if band_lines.is_empty() || main_lines.len() < 2 {
+        return false;
+    }
+
+    let band_max_w = band_lines
+        .iter()
+        .map(|l| l.bbox.width())
+        .fold(0.0_f64, f64::max);
+    let main_max_w = main_lines
+        .iter()
+        .map(|l| l.bbox.width())
+        .fold(0.0_f64, f64::max);
+    if main_max_w < 2.5 * band_max_w || band_max_w > 0.10 * w {
+        return false;
+    }
+
+    let all_short_labels = band_lines
+        .iter()
+        .all(|l| l.bbox.width() <= 0.10 * w && non_ws_char_count(l.text.trim()) <= 8);
+    if !all_short_labels {
+        return false;
+    }
+
+    let mut band_heights: Vec<f64> = band_lines.iter().map(|l| l.bbox.height()).collect();
+    let band_median_h = percentile(&mut band_heights, 0.50);
+    let band_max_h = band_heights.iter().copied().fold(0.0_f64, f64::max);
+
+    if is_left_edge {
+        // Extra strict on the left edge so single short titles/headings are never stripped.
+        band_lines.len() >= 2 && band_median_h <= 0.95 * ref_h && band_max_h <= 1.15 * ref_h
+    } else if band_lines.len() >= 2 {
+        band_median_h <= 1.05 * ref_h
+    } else {
+        band_max_h < 0.85 * ref_h && non_ws_char_count(band_lines[0].text.trim()) <= 4
+    }
+}
+
+/// Detect bottom-right floating action buttons (`AI`, `听`, `： At,`, `At,`, etc.).
+fn is_bottom_right_floating_button(line: &OcrLine, effective_right: f64, h: f64) -> bool {
+    if effective_right <= 0.0 || h <= 0.0 {
+        return false;
+    }
+    let in_bottom_right = line.bbox.x1 > 0.80 * effective_right
+        && line.bbox.x2 > 0.85 * effective_right
+        && line.bbox.y1 > 0.72 * h;
+    let very_narrow = line.bbox.width() < 0.085 * effective_right;
+    if !in_bottom_right || !very_narrow {
+        return false;
+    }
+
+    let trimmed = line.text.trim();
+    let non_ws: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    if non_ws.is_empty() {
+        return true;
+    }
+    let cjk_count = non_ws.iter().filter(|&&c| is_cjk_ideograph(c)).count();
+    let alnum_count = non_ws.iter().filter(|&&c| c.is_alphanumeric()).count();
+
+    // Short non-CJK / symbol / ASCII OCR reads from circular AI/audio badges (e.g. `AI`, `At,`, `： At,`).
+    if cjk_count == 0
+        && non_ws.len() <= 6
+        && alnum_count <= 3
+        && !(non_ws.len() == 1 && ends_with_sentence_terminal(trimmed))
+    {
+        return true;
+    }
+
+    // Known short CJK floating controls (`听`, `听书`, `目录`, `设置`).
+    let compact: String = non_ws.iter().collect();
+    if matches!(compact.as_str(), "听" | "听书" | "目录" | "设置") {
+        return true;
+    }
+
+    // Extreme bottom-right 1–2 char floating badge.
+    line.bbox.x1 > 0.84 * effective_right
+        && line.bbox.width() < 0.075 * effective_right
+        && non_ws.len() <= 2
+}
+
+/// Filter window title bar and sparse top toolbars separated from body text by a large vertical gap,
+/// while preserving chapter titles and normal body lines near the top of borderless editors.
+fn strip_top_chrome(lines: &[OcrLine], effective_right: f64, h: f64) -> Vec<OcrLine> {
+    if lines.len() < 5 || effective_right <= 0.0 || h < 200.0 {
+        return lines.to_vec();
+    }
+
+    // Estimate body height from lines below the top chrome zone so toolbar fonts don't skew it.
+    let lower_lines: Vec<OcrLine> = lines
+        .iter()
+        .filter(|l| l.bbox.y1 > 0.14 * h)
+        .cloned()
+        .collect();
+    let ref_h = if lower_lines.len() >= 3 {
+        estimate_body_line_height(&lower_lines, effective_right)
+    } else {
+        estimate_body_line_height(lines, effective_right)
+    };
+
+    // Group vertically overlapping lines into horizontal rows sorted top-to-bottom.
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_by(|&a, &b| {
+        lines[a]
+            .bbox
+            .y1
+            .total_cmp(&lines[b].bbox.y1)
+            .then_with(|| lines[a].bbox.x1.total_cmp(&lines[b].bbox.x1))
+    });
+
+    struct YRow {
+        y1: f64,
+        y2: f64,
+        indices: Vec<usize>,
+    }
+    let mut rows: Vec<YRow> = Vec::new();
+    for idx in order {
+        let bbox = lines[idx].bbox;
+        if let Some(last) = rows.last_mut() {
+            if bbox.y1 <= last.y2 {
+                last.y2 = last.y2.max(bbox.y2);
+                last.indices.push(idx);
+                continue;
+            }
+        }
+        rows.push(YRow {
+            y1: bbox.y1,
+            y2: bbox.y2,
+            indices: vec![idx],
+        });
+    }
+
+    if rows.len() < 2 {
+        return lines.to_vec();
+    }
+
+    let Some(deepest_top_row) = rows.iter().rposition(|r| r.y2 <= 0.14 * h) else {
+        return lines.to_vec();
+    };
+
+    for cut in (0..=deepest_top_row).rev() {
+        if cut + 1 >= rows.len() {
+            continue;
+        }
+        let top_count: usize = rows[..=cut].iter().map(|r| r.indices.len()).sum();
+        let below_count = lines.len().saturating_sub(top_count);
+        if below_count < 4 || top_count >= below_count {
+            continue;
+        }
+
+        let gap = rows[cut + 1].y1 - rows[cut].y2;
+        let required_gap = if rows[cut].y2 <= 0.055 * h {
+            (0.025 * h).max(1.2 * ref_h)
+        } else {
+            (0.045 * h).max(1.8 * ref_h)
+        };
+        if gap < required_gap {
+            continue;
+        }
+
+        let all_rows_look_like_chrome = rows[..=cut].iter().all(|row| {
+            let row_lines: Vec<&OcrLine> = row.indices.iter().map(|&i| &lines[i]).collect();
+            is_top_chrome_row(&row_lines, row.y2, effective_right, h, ref_h)
+        });
+        if !all_rows_look_like_chrome {
+            continue;
+        }
+
+        let mut drop_mask = vec![false; lines.len()];
+        for row in &rows[..=cut] {
+            for &idx in &row.indices {
+                drop_mask[idx] = true;
+            }
+        }
+        return lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| (!drop_mask[i]).then_some(l.clone()))
+            .collect();
+    }
+
+    lines.to_vec()
+}
+
+fn is_top_chrome_row(
+    row_lines: &[&OcrLine],
+    row_y2: f64,
+    effective_right: f64,
+    h: f64,
+    ref_h: f64,
+) -> bool {
+    if row_lines.is_empty() {
+        return false;
+    }
+
+    // Never classify a row containing a wide tall chapter heading as UI chrome.
+    let has_chapter_heading = row_lines
+        .iter()
+        .any(|l| l.bbox.height() > 1.25 * ref_h && l.bbox.width() > 0.12 * effective_right);
+    if has_chapter_heading {
+        return false;
+    }
+
+    let mut heights: Vec<f64> = row_lines.iter().map(|l| l.bbox.height()).collect();
+    let row_median_h = percentile(&mut heights, 0.50);
+    let row_max_w = row_lines
+        .iter()
+        .map(|l| l.bbox.width())
+        .fold(0.0_f64, f64::max);
+
+    // 1. OS/app window title bar in the very top strip.
+    if row_y2 <= 0.055 * h
+        && row_median_h <= 1.15 * ref_h
+        && (row_median_h <= 0.90 * ref_h
+            || row_max_w < 0.35 * effective_right
+            || row_lines.len() >= 2)
+    {
+        return true;
+    }
+
+    // 2. Small-font running header or reading toolbar.
+    if row_median_h <= 0.85 * ref_h {
+        return true;
+    }
+
+    // 3. Sparse multi-item toolbar row (distinct from symmetric dual-column body lines).
+    if row_lines.len() >= 2 && row_median_h <= 1.05 * ref_h {
+        let mid_x = effective_right * 0.5;
+        let all_left_half = row_lines.iter().all(|l| l.bbox.center_x() < mid_x);
+        let all_right_half = row_lines.iter().all(|l| l.bbox.center_x() >= mid_x);
+        let narrow_count = row_lines
+            .iter()
+            .filter(|l| l.bbox.width() < 0.15 * effective_right)
+            .count();
+        if row_lines.len() >= 3
+            || all_left_half
+            || all_right_half
+            || narrow_count * 2 >= row_lines.len()
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Detect whether the page has a two-column spread using horizontal projection histograms.
@@ -378,7 +796,8 @@ fn find_gutter_split(lines: &[OcrLine], image_width: u32, config: &ClusterConfig
 }
 
 /// Merge fragments on the same logical line within a single column.
-/// Fragments are merged when `overlap_y / min(h1, h2) > 0.6` and sorted left-to-right.
+/// Fragments are merged left-to-right only when they share strong vertical overlap,
+/// compatible line heights, and a bounded horizontal gap (never jumping across wide whitespace).
 pub fn merge_same_line_fragments(lines: &[OcrLine], config: &ClusterConfig) -> Vec<OcrLine> {
     if lines.is_empty() {
         return Vec::new();
@@ -387,26 +806,49 @@ pub fn merge_same_line_fragments(lines: &[OcrLine], config: &ClusterConfig) -> V
     let mut sorted = lines.to_vec();
     sorted.sort_by(|a, b| {
         a.bbox
-            .center_y()
-            .total_cmp(&b.bbox.center_y())
-            .then_with(|| a.bbox.x1.total_cmp(&b.bbox.x1))
+            .x1
+            .total_cmp(&b.bbox.x1)
+            .then_with(|| a.bbox.center_y().total_cmp(&b.bbox.center_y()))
     });
 
     let mut groups: Vec<Vec<OcrLine>> = Vec::new();
 
     for line in sorted {
+        let line_h = line.bbox.height();
         let mut matched_group: Option<usize> = None;
-        let mut best_overlap = 0.0_f64;
+        let mut best_match: Option<(f64, f64)> = None;
 
         for (idx, group) in groups.iter().enumerate() {
-            // Compare against the group's vertical envelope.
             let group_rect = group
                 .iter()
                 .skip(1)
                 .fold(group[0].bbox, |acc, item| acc.union(&item.bbox));
             let overlap = group_rect.vertical_overlap_ratio(&line.bbox);
-            if overlap > config.same_line_overlap_ratio && overlap > best_overlap {
-                best_overlap = overlap;
+            if overlap <= config.same_line_overlap_ratio {
+                continue;
+            }
+
+            let avg_h = group.iter().map(|g| g.bbox.height()).sum::<f64>() / group.len() as f64;
+            let min_h = avg_h.min(line_h);
+            let max_h = avg_h.max(line_h);
+            if min_h <= 0.0 || max_h / min_h > config.same_line_max_height_ratio {
+                continue;
+            }
+
+            let horiz_gap = (line.bbox.x1 - group_rect.x2).max(0.0);
+            if horiz_gap > config.same_line_max_gap_mult * max_h {
+                continue;
+            }
+
+            let better = match best_match {
+                None => true,
+                Some((best_ov, best_gap)) => {
+                    overlap > best_ov + 1e-6
+                        || ((overlap - best_ov).abs() <= 1e-6 && horiz_gap < best_gap)
+                }
+            };
+            if better {
+                best_match = Some((overlap, horiz_gap));
                 matched_group = Some(idx);
             }
         }
@@ -443,35 +885,79 @@ pub fn merge_same_line_fragments(lines: &[OcrLine], config: &ClusterConfig) -> V
 }
 
 /// Compute column typography statistics (`H`, `G`, `col_left`, `col_right`, `char_w`).
+/// Statistics are derived from body-like lines only and exclude overlapping (`gap <= 0`) artifacts.
 pub fn compute_column_stats(lines: &[OcrLine]) -> Option<ColumnStats> {
     if lines.is_empty() {
         return None;
     }
 
-    let mut heights: Vec<f64> = lines.iter().map(|l| l.bbox.height()).collect();
+    let max_width = lines
+        .iter()
+        .map(|l| l.bbox.width())
+        .fold(0.0_f64, f64::max);
+
+    let mut rough_heights: Vec<f64> = lines
+        .iter()
+        .filter(|l| l.bbox.width() >= 0.35 * max_width)
+        .map(|l| l.bbox.height())
+        .collect();
+    if rough_heights.len() < 2 {
+        rough_heights = lines.iter().map(|l| l.bbox.height()).collect();
+    }
+    let rough_h = percentile(&mut rough_heights, 0.50).max(1.0);
+
+    let body_lines: Vec<&OcrLine> = lines
+        .iter()
+        .filter(|l| {
+            let h = l.bbox.height();
+            h >= 0.65 * rough_h && h <= 1.35 * rough_h && l.bbox.width() >= 0.25 * max_width
+        })
+        .collect();
+
+    let mut stat_lines: Vec<&OcrLine> = if body_lines.len() >= 2 {
+        body_lines
+    } else {
+        lines.iter().collect()
+    };
+    stat_lines.sort_by(|a, b| {
+        a.bbox
+            .y1
+            .total_cmp(&b.bbox.y1)
+            .then_with(|| a.bbox.x1.total_cmp(&b.bbox.x1))
+    });
+
+    let mut heights: Vec<f64> = stat_lines.iter().map(|l| l.bbox.height()).collect();
     let median_height = percentile(&mut heights, 0.50).max(1.0);
 
-    let mut x1s: Vec<f64> = lines.iter().map(|l| l.bbox.x1).collect();
-    let mut x2s: Vec<f64> = lines.iter().map(|l| l.bbox.x2).collect();
+    let mut x1s: Vec<f64> = stat_lines.iter().map(|l| l.bbox.x1).collect();
+    let mut x2s: Vec<f64> = stat_lines.iter().map(|l| l.bbox.x2).collect();
     let col_left = percentile(&mut x1s, 0.10);
     let col_right = percentile(&mut x2s, 0.90);
 
-    let all_gaps: Vec<f64> = lines
+    let signed_gaps: Vec<f64> = stat_lines
         .windows(2)
-        .map(|w| (w[1].bbox.y1 - w[0].bbox.y2).max(0.0))
+        .map(|w| w[1].bbox.y1 - w[0].bbox.y2)
         .collect();
 
-    // Exclude obvious large paragraph/section gaps before computing the regular line gap.
-    // If every gap exceeds 2 * median_height (e.g. isolated single-line headings/paragraphs),
-    // fall back to standard leading (0.35 * median_height) so those gaps still trigger splits.
-    let mut regular_gaps: Vec<f64> = all_gaps
+    // Exclude overlapping artifacts (`gap <= 0`) and obvious large paragraph/section jumps (`> 2*H`).
+    let mut regular_gaps: Vec<f64> = signed_gaps
         .iter()
         .copied()
-        .filter(|&g| g <= 2.0 * median_height)
+        .filter(|&g| g > 0.0 && g <= 2.0 * median_height)
         .collect();
 
-    let typical_gap = if !regular_gaps.is_empty() {
+    let touching_zero_count = signed_gaps
+        .iter()
+        .filter(|&&g| (-0.5..=0.0).contains(&g))
+        .count();
+    let mostly_touching = !signed_gaps.is_empty()
+        && touching_zero_count * 2 >= signed_gaps.len()
+        && touching_zero_count >= 2;
+
+    let typical_gap = if !regular_gaps.is_empty() && !mostly_touching {
         percentile(&mut regular_gaps, 0.25)
+    } else if mostly_touching {
+        0.0
     } else {
         0.35 * median_height
     };
@@ -892,5 +1378,231 @@ mod tests {
         assert!(expanded.paragraph_text.contains("后一段起始"));
         assert!((expanded.paragraph_bbox.y1 - 100.0).abs() < 1e-6);
         assert!((expanded.paragraph_bbox.y2 - 192.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn weread_appbao_1707x985_regression_strips_chrome_and_clusters_paragraphs() {
+        // Real Windows.Media.Ocr lines captured from Tencent AppBao running WeRead (1707x985).
+        let raw_lines = vec![
+            line("令微信读书", 25.0, 17.0, 150.0, 39.0),
+            line("源起", 78.0, 237.0, 144.0, 270.0),
+            line("本书介绍了目前我对判断和决策的理解，它受到心理", 78.0, 322.0, 736.0, 349.0),
+            line("学近几十年来研究成果的影响。然而，本书的中心", 78.0, 371.0, 735.0, 398.0),
+            line("思想可以追溯到1969年那个幸运日。当时我在耶路", 78.0, 420.0, 735.0, 446.0),
+            line("撒冷希伯来大学心理学系任教。那天，我邀请一位同", 78.0, 469.0, 735.0, 496.0),
+            line("事担任研讨会的嘉宾，他就是决策研究领域的后起之", 78.0, 518.0, 736.0, 545.0),
+            line("秀阿莫斯·特沃斯基。事实上，他无论做什么都出类", 78.0, 567.0, 736.0, 594.0),
+            line("拔萃。我知道我们的相处会扌察出火花。认识阿莫斯的", 78.0, 616.0, 735.0, 643.0),
+            line("人大多认为他的聪慧无人能及。他才华横溢，能说会", 78.0, 665.0, 736.0, 692.0),
+            line("道，魅力非凡。他还有个天賦，记得住各种有趣的笑", 78.0, 714.0, 736.0, 741.0),
+            line("话，并能利用它们来阐明观点。和他相处你永远不会", 78.0, 763.0, 736.0, 790.0),
+            line("觉得无聊。那年他32岁，我35岁。", 79.0, 812.0, 487.0, 839.0),
+            line("付费", 1311.0, 81.0, 1336.0, 95.0),
+            line("/涂鸦模式PenciI笔记模式、丿", 936.0, 87.0, 1319.0, 107.0),
+            line("914匕", 1482.0, 83.0, 1551.0, 111.0),
+            line("在研讨会上，阿莫斯谈到密歇根大学正在进行的一", 895.0, 219.0, 1524.0, 246.0),
+            line("研究项目，该研究要回答的问题是：人类是高明的直", 895.0, 268.0, 1553.0, 295.0),
+            line("觉性统计学家吗？我们已经知道，人类是优秀的直觉", 896.0, 317.0, 1553.0, 344.0),
+            line("性语法学家：4岁的孩子并不知道语法规则的存在，说", 895.0, 366.0, 1553.0, 393.0),
+            line("话时却能毫不费力地遵守语法规则。人类对统计学的", 895.0, 415.0, 1552.0, 441.0),
+            line("基本原理也有类似的直觉吗？阿莫斯的答案是有限度", 895.0, 464.0, 1553.0, 491.0),
+            line("的是。我们在研讨会上进行了激烈的讨论，最终得出", 896.0, 513.0, 1551.0, 540.0),
+            line("结论：更好的答案是有限度的否。", 895.0, 562.0, 1296.0, 588.0),
+            line("我和阿莫斯都喜欢这种交流活动，认为直觉性统计是", 895.0, 639.0, 1553.0, 666.0),
+            line("个有趣的话题，若是能携手共同探索它，将其乐无", 895.0, 688.0, 1552.0, 715.0),
+            line("穷。那个周五，我们在耶路撒冷的里蒙咖啡馆共进", 896.0, 737.0, 1552.0, 764.0),
+            line("午餐，那几是波希米亚人和教授们最喜欢去", 895.0, 786.0, 1439.0, 813.0),
+            line("： At,", 1420.0, 820.0, 1510.0, 857.0),
+            line("我们打算对经验丰富的研究人员进行统计直", 895.0, 835.0, 1439.0, 862.0),
+            line("旋转", 1649.0, 219.0, 1685.0, 235.0),
+            line("调字体", 1640.0, 321.0, 1694.0, 338.0),
+            line("口）", 1653.0, 385.0, 1680.0, 409.0),
+            line("小窗", 1649.0, 525.0, 1684.0, 542.0),
+            line("隐身", 1650.0, 766.0, 1684.0, 783.0),
+            line("囗囗", 1655.0, 831.0, 1679.0, 842.0),
+            line("囗囗", 1655.0, 844.0, 1679.0, 855.0),
+        ];
+
+        let cfg = ClusterConfig::default();
+        let page = PageIndex::build(&raw_lines, 1707, 985, &cfg);
+
+        assert!(page.is_dual_column, "should detect dual-column WeRead spread");
+        assert_eq!(
+            page.left_lines.len(),
+            12,
+            "left column should keep heading + 11 body lines only: {:?}",
+            page.left_lines
+        );
+        assert_eq!(page.left_lines[0].text, "源起");
+        assert!(
+            page.left_lines.iter().all(|l| !l.text.contains("微信读书")),
+            "window title bar should be stripped from left column"
+        );
+
+        assert_eq!(
+            page.right_lines.len(),
+            13,
+            "right column should keep 13 body lines only: {:?}",
+            page.right_lines
+        );
+        for forbidden in ["付费", "涂鸦模式", "914", "旋转", "调字体", "口）", "小窗", "隐身", "At", "囗囗"] {
+            assert!(
+                page.right_lines.iter().all(|l| !l.text.contains(forbidden)),
+                "chrome token `{forbidden}` leaked into right_lines: {:?}",
+                page.right_lines
+            );
+            assert!(
+                !page.page_context.contains(forbidden),
+                "chrome token `{forbidden}` leaked into page_context"
+            );
+        }
+
+        let right_stats = page.right_stats.expect("right stats");
+        assert!(
+            (right_stats.typical_gap - 22.0).abs() <= 1.0,
+            "expected ~22px line gap, got {}",
+            right_stats.typical_gap
+        );
+        assert!(
+            right_stats.col_right <= 1560.0,
+            "expected right column right edge <= 1560, got {}",
+            right_stats.col_right
+        );
+
+        // 1. Click right column paragraph 1, line 1 -> must capture all 8 lines cleanly.
+        let right_p1 = page
+            .hit_paragraph(1100.0, 232.0, &cfg)
+            .expect("hit right p1");
+        assert_eq!(right_p1.column, ColumnSide::Right);
+        assert_eq!(right_p1.line_range, (0, 7));
+        assert_eq!(right_p1.column_line_count, 13);
+        assert!(right_p1.paragraph_text.starts_with("在研讨会上"));
+        assert!(right_p1
+            .paragraph_text
+            .ends_with("最终得出结论：更好的答案是有限度的否。"));
+        assert!(
+            right_p1.paragraph_bbox.x2 <= 1560.0,
+            "paragraph_bbox.x2 overflowed into sidebar: {}",
+            right_p1.paragraph_bbox.x2
+        );
+
+        // 2. Click right column paragraph 2 -> must capture all 5 lines cleanly.
+        let right_p2 = page
+            .hit_paragraph(1100.0, 700.0, &cfg)
+            .expect("hit right p2");
+        assert_eq!(right_p2.column, ColumnSide::Right);
+        assert_eq!(right_p2.line_range, (8, 12));
+        assert!(right_p2.paragraph_text.starts_with("我和阿莫斯"));
+        assert!(right_p2.paragraph_text.ends_with("统计直"));
+        assert!(right_p2.paragraph_bbox.x2 <= 1560.0);
+
+        // 3. Click left column body -> 11 lines, must not swallow heading `源起`.
+        let left_body = page
+            .hit_paragraph(300.0, 430.0, &cfg)
+            .expect("hit left body");
+        assert_eq!(left_body.column, ColumnSide::Left);
+        assert_eq!(left_body.line_range, (1, 11));
+        assert!(left_body.paragraph_text.starts_with("本书介绍了"));
+        assert!(left_body.paragraph_text.ends_with("那年他32岁，我35岁。"));
+        assert!(!left_body.paragraph_text.contains("源起"));
+
+        // 4. Click left column heading `源起` -> only hits `源起`.
+        let heading = page
+            .hit_paragraph(110.0, 250.0, &cfg)
+            .expect("hit heading");
+        assert_eq!(heading.column, ColumnSide::Left);
+        assert_eq!(heading.line_range, (0, 0));
+        assert_eq!(heading.paragraph_text, "源起");
+    }
+
+    #[test]
+    fn merge_same_line_fragments_rejects_large_horizontal_gap_and_font_size_mismatch() {
+        let cfg = ClusterConfig::default();
+        // Distant same-height fragment (gap = 125px > 2.5 * 27 = 67.5px) must NOT merge.
+        let wide_gap_lines = vec![
+            line("在研讨会上，阿莫斯谈到密歇根大学", 895.0, 219.0, 1524.0, 246.0),
+            line("旋转", 1649.0, 219.0, 1685.0, 246.0),
+        ];
+        let merged_gap = merge_same_line_fragments(&wide_gap_lines, &cfg);
+        assert_eq!(merged_gap.len(), 2);
+
+        // Close but different font height (27 / 16 = 1.69 > 1.50) must NOT merge.
+        let height_mismatch_lines = vec![
+            line("正文片段", 895.0, 219.0, 1020.0, 246.0),
+            line("小标", 1030.0, 224.0, 1066.0, 240.0),
+        ];
+        let merged_height = merge_same_line_fragments(&height_mismatch_lines, &cfg);
+        assert_eq!(merged_height.len(), 2);
+    }
+
+    #[test]
+    fn compute_column_stats_ignores_narrow_noise_and_overlapping_gaps() {
+        // Real body lines have H=27, line gap=22px, paragraph gap=51px.
+        // Inject narrow/overlapping noise lines to verify stats remain robust.
+        let lines = vec![
+            line("第一段第一行完整正文文字内容排满整行", 895.0, 219.0, 1553.0, 246.0),
+            line("第一段第二行完整正文文字内容排满整行", 895.0, 268.0, 1553.0, 295.0),
+            line("口）", 1653.0, 288.0, 1680.0, 312.0), // overlapping narrow noise
+            line("第一段第三行完整正文文字内容结束。", 895.0, 317.0, 1296.0, 344.0),
+            line("第二段第一行完整正文文字内容排满整行", 895.0, 395.0, 1553.0, 422.0),
+            line("隐身", 1650.0, 424.0, 1684.0, 441.0), // tiny-gap narrow noise
+            line("第二段第二行完整正文文字内容继续。", 895.0, 444.0, 1553.0, 471.0),
+        ];
+
+        let stats = compute_column_stats(&lines).expect("stats");
+        assert!((stats.median_height - 27.0).abs() < 1e-6);
+        assert!((stats.typical_gap - 22.0).abs() < 1e-6, "got {}", stats.typical_gap);
+        assert!((stats.col_right - 1553.0).abs() < 1e-6, "got {}", stats.col_right);
+    }
+
+    #[test]
+    fn chrome_filter_preserves_borderless_editor_top_line_and_left_chapter_opener() {
+        let cfg = ClusterConfig::default();
+
+        // 1. Borderless editor where real body text starts right near y=0.
+        let editor_lines = vec![
+            line("第一行正文紧贴窗口顶部没有应用标题栏干扰", 40.0, 16.0, 760.0, 42.0),
+            line("第二行正文以正常行距紧随其后展开叙述", 40.0, 54.0, 760.0, 80.0),
+            line("第三行正文继续填满编辑器宽度内容完整", 40.0, 92.0, 760.0, 118.0),
+            line("第四行正文结束第一段内容。", 40.0, 130.0, 460.0, 156.0),
+            line("第五行开启新一段正文内容继续说明。", 40.0, 186.0, 760.0, 212.0),
+        ];
+        let editor_page = PageIndex::build(&editor_lines, 900, 700, &cfg);
+        assert_eq!(editor_page.left_lines.len(), 5);
+        assert_eq!(
+            editor_page.left_lines[0].text,
+            "第一行正文紧贴窗口顶部没有应用标题栏干扰"
+        );
+
+        // 2. Dual-column chapter opener: left page only has a short chapter title,
+        //    right page has full body text — left title must NOT be treated as a left sidebar.
+        let opener_lines = vec![
+            line("第一部分", 80.0, 260.0, 210.0, 296.0),
+            line("右栏第一段第一行正文排满整栏宽度内容", 860.0, 200.0, 1500.0, 227.0),
+            line("右栏第一段第二行正文排满整栏宽度内容", 860.0, 249.0, 1500.0, 276.0),
+            line("右栏第一段第三行正文排满整栏宽度内容", 860.0, 298.0, 1500.0, 325.0),
+            line("右栏第一段第四行正文结束。", 860.0, 347.0, 1260.0, 374.0),
+        ];
+        let opener_filtered = filter_noise_lines(&opener_lines, 1600, 900, &cfg);
+        assert!(
+            opener_filtered.iter().any(|l| l.text == "第一部分"),
+            "chapter opener title on left page must be preserved"
+        );
+
+        // 3. Genuine narrow left icon rail beside left-half content IS stripped.
+        let left_rail_lines = vec![
+            line("目录", 16.0, 180.0, 52.0, 198.0),
+            line("笔记", 16.0, 260.0, 52.0, 278.0),
+            line("设置", 16.0, 340.0, 52.0, 358.0),
+            line("正文第一行从左侧较近位置开始并横跨页面", 140.0, 180.0, 1180.0, 207.0),
+            line("正文第二行继续排满阅读区域宽度内容完整", 140.0, 229.0, 1180.0, 256.0),
+            line("正文第三行继续排满阅读区域宽度内容完整", 140.0, 278.0, 1180.0, 305.0),
+            line("正文第四行结束本段。", 140.0, 327.0, 620.0, 354.0),
+        ];
+        let rail_page = PageIndex::build(&left_rail_lines, 1300, 800, &cfg);
+        assert_eq!(rail_page.left_lines.len(), 4);
+        for nav in ["目录", "笔记", "设置"] {
+            assert!(rail_page.left_lines.iter().all(|l| l.text != nav));
+        }
     }
 }

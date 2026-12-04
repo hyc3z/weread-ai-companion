@@ -16,7 +16,7 @@
         "title": "WeRead AI Companion",
         "url": "index.html#popover",
         "width": 440,
-        "height": 390,
+        "height": 440,
         "minWidth": 340,
         "minHeight": 240,
         "resizable": true,

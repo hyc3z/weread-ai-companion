@@ -11,7 +11,7 @@ pub const EVENT_OVERLAY_UPDATED: &str = "companion://overlay";
 
 /// Default logical size for the Popover window when anchoring before user resizes.
 pub const DEFAULT_POPOVER_WIDTH_LOGICAL: f64 = 440.0;
-pub const DEFAULT_POPOVER_HEIGHT_LOGICAL: f64 = 390.0;
+pub const DEFAULT_POPOVER_HEIGHT_LOGICAL: f64 = 440.0;
 /// Visual padding (in logical CSS pixels) around the highlighted paragraph in the Overlay window.
 pub const OVERLAY_PADDING_CSS: f64 = 10.0;
 
@@ -277,7 +277,7 @@ mod tests {
     #[test]
     fn popover_prefers_opposite_column_and_stays_inside_work_area() {
         let work_area = Rect::new(0.0, 0.0, 1920.0, 1040.0);
-        let pop_size = (440.0, 390.0);
+        let pop_size = (DEFAULT_POPOVER_WIDTH_LOGICAL, DEFAULT_POPOVER_HEIGHT_LOGICAL);
 
         // Left column paragraph -> should anchor to its right
         let left_para = Rect::new(100.0, 200.0, 820.0, 340.0);
@@ -302,7 +302,10 @@ mod tests {
         // 150% DPI monitor (2880x1740 physical work area)
         let work_area = Rect::new(0.0, 0.0, 2880.0, 1740.0);
         let scale = 1.5;
-        let pop_size = (440.0 * scale, 390.0 * scale);
+        let pop_size = (
+            DEFAULT_POPOVER_WIDTH_LOGICAL * scale,
+            DEFAULT_POPOVER_HEIGHT_LOGICAL * scale,
+        );
         // Paragraph tucked right into the bottom-right corner
         let corner_para = Rect::new(2200.0, 1500.0, 2850.0, 1710.0);
 
