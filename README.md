@@ -48,9 +48,37 @@ npm run tauri dev
 cd src-tauri
 cargo test
 
-# 构建生产版本前端与可执行文件
-npm run tauri build -- --no-bundle
+# 一键构建完整 Windows 安装包与便携包（输出至 release-artifacts/）
+npm run build:release
 ```
+
+## 版本号机制与 GitHub Actions 自动发布
+
+项目以根目录的 [`VERSION`](./VERSION) 文件作为唯一版本号来源（遵循 SemVer，如 `0.1.0`、`0.2.0-beta.1`），并通过 [`scripts/version.mjs`](./scripts/version.mjs) 自动同步至 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 与 `src-tauri/Cargo.lock`。
+
+### 日常发版流程（改版本号即自动发布）
+
+```powershell
+# 方式 1（推荐）：一行命令递增版本号并同步所有配置文件
+npm run version:bump -- patch      # 0.1.0 -> 0.1.1（也支持 minor / major / 0.2.0-beta.1）
+
+# 方式 2：直接修改根目录 VERSION 文件后同步
+npm run version:sync
+
+# 校验各文件版本号是否一致
+npm run version:check
+```
+
+将包含版本号变更的提交推送（或合并 PR）到 `main` 分支后，[`.github/workflows/release.yml`](./.github/workflows/release.yml) 会自动执行：
+1. **版本变更检测**：读取 `VERSION`（兼容直接修改 `package.json` 版本号）并校验对应 tag `v<版本号>` 是否已存在；若未变化则快速跳过，不重复发版。
+2. **自动构建与测试**：同步所有配置文件版本号 → 前端 TypeScript/Vite 构建 → `cargo test` 单元测试 → `tauri build` 生成 Windows 安装包。
+3. **自动创建 Tag 并发布 GitHub Release**：上传以下产物并自动生成 Release Notes（含 `-` 后缀的版本自动标记为 Pre-release）：
+   - `WeRead-AI-Companion_<version>_x64-setup.exe`（NSIS 中文/英文安装程序）
+   - `WeRead-AI-Companion_<version>_x64.msi`（MSI 安装程序）
+   - `WeRead-AI-Companion_<version>_x64-portable.zip`（免安装绿色便携包）
+   - `SHA256SUMS.txt`（产物校验和）
+
+此外，[`.github/workflows/ci.yml`](./.github/workflows/ci.yml) 会在 PR 及非 `main` 分支推送时自动执行版本号一致性校验、前端构建与 Rust 测试。
 
 ### Phase 1 使用方式
 1. 启动后应用常驻 Windows 系统托盘（右键托盘图标可暂停/启用监听、切换「全部窗口 / 仅阅读器白名单」、打开双栏演示段落或退出）。

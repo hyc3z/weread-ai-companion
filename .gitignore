@@ -12,6 +12,7 @@ dist/
 # Rust / Tauri
 /src-tauri/target/
 /src-tauri/gen/schemas/
+/release-artifacts/
 
 # Models / Large OCR assets (download via script, avoid committing binaries)
 *.onnx

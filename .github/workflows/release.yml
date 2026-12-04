@@ -1,0 +1,145 @@
+name: Auto Release on Version Bump
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: "Force rebuild and overwrite release assets even if tag v<VERSION> already exists"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-version:
+    name: Detect Version Change
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.resolve.outputs.should_release }}
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+      tag_exists: ${{ steps.resolve.outputs.tag_exists }}
+      reason: ${{ steps.resolve.outputs.reason }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve version and check if release is needed
+        id: resolve
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          FORCE_RELEASE: ${{ inputs.force_release }}
+        run: node scripts/version.mjs resolve-ci
+
+      - name: Print decision summary
+        run: |
+          echo "Version: ${{ steps.resolve.outputs.version }}"
+          echo "Tag: ${{ steps.resolve.outputs.tag }}"
+          echo "Should release: ${{ steps.resolve.outputs.should_release }}"
+          echo "Reason: ${{ steps.resolve.outputs.reason }}"
+
+  build-and-release:
+    name: Build Windows Release (${{ needs.check-version.outputs.tag }})
+    needs: check-version
+    if: needs.check-version.outputs.should_release == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Sync version across all manifests
+        run: node scripts/version.mjs sync --version "${{ needs.check-version.outputs.version }}"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Type-check and build frontend
+        run: npm run build
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Tauri Windows installers (NSIS & MSI)
+        run: npx tauri build --ci
+
+      - name: Package portable ZIP & SHA256SUMS
+        run: node scripts/package-portable.mjs
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: WeRead-AI-Companion-${{ needs.check-version.outputs.tag }}-windows-x64
+          path: release-artifacts/*
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.check-version.outputs.tag }}
+          VERSION: ${{ needs.check-version.outputs.version }}
+          IS_PRERELEASE: ${{ needs.check-version.outputs.is_prerelease }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          $files = @(Get-ChildItem -Path "release-artifacts" -File | ForEach-Object { $_.FullName })
+          if ($files.Count -eq 0) {
+            throw "No release artifacts found in release-artifacts/"
+          }
+
+          $ErrorActionPreference = "Continue"
+          $null = & gh release view "$env:TAG" 2>&1
+          $releaseExists = ($LASTEXITCODE -eq 0)
+
+          if ($releaseExists) {
+            Write-Host "Release $env:TAG already exists; overwriting assets (--clobber)..."
+            & gh release upload "$env:TAG" @files --clobber
+          } else {
+            $argsList = @(
+              "release", "create", "$env:TAG"
+            ) + $files + @(
+              "--target", "$env:TARGET_SHA",
+              "--title", "WeRead AI Companion $env:TAG",
+              "--generate-notes"
+            )
+            if ($env:IS_PRERELEASE -eq "true") {
+              $argsList += "--prerelease"
+            }
+            Write-Host "Creating GitHub Release $env:TAG for commit $env:TARGET_SHA..."
+            & gh @argsList
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to publish GitHub Release $env:TAG (exit code $LASTEXITCODE)"
+          }

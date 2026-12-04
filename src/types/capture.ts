@@ -40,6 +40,7 @@ export interface OverlayPayload {
 }
 
 export interface CompanionStatus {
+  app_version: string;
   hook_enabled: boolean;
   filter_mode: WindowFilterMode;
   ocr_engine: string;

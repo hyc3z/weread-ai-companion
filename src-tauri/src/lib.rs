@@ -25,6 +25,8 @@ use crate::input_hook::{
 use crate::ocr::{OcrEngine, OcrLine, Rect};
 use crate::paragraph_cluster::{ColumnSide, PageIndex};
 
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 const TRAY_ID_STATUS: &str = "status";
 const TRAY_ID_TOGGLE: &str = "toggle_hook";
 const TRAY_ID_FILTER: &str = "toggle_filter";
@@ -34,6 +36,7 @@ const TRAY_ID_QUIT: &str = "quit";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompanionStatus {
+    pub app_version: String,
     pub hook_enabled: bool,
     pub filter_mode: WindowFilterMode,
     pub ocr_engine: String,
@@ -79,9 +82,9 @@ fn refresh_tray_labels(state: &AppState) {
     if let Ok(guard) = state.tray_status_item.lock() {
         if let Some(item) = guard.as_ref() {
             let label = if enabled {
-                "WeRead 陪读助手 · 监听中 (Alt + 左键)"
+                format!("WeRead 陪读助手 v{APP_VERSION} · 监听中 (Alt + 左键)")
             } else {
-                "WeRead 陪读助手 · 已暂停"
+                format!("WeRead 陪读助手 v{APP_VERSION} · 已暂停")
             };
             let _ = item.set_text(label);
         }
@@ -123,6 +126,7 @@ fn get_companion_status(state: State<'_, Arc<AppState>>) -> CompanionStatus {
         .map(|s| (s.recent_pages_count(), s.is_pinned()))
         .unwrap_or((0, false));
     CompanionStatus {
+        app_version: APP_VERSION.to_string(),
         hook_enabled: state.hook_shared.is_enabled(),
         filter_mode: state.hook_shared.filter_config().mode,
         ocr_engine: state.ocr_engine_name.clone(),
@@ -645,7 +649,7 @@ fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
     let status_item = MenuItem::with_id(
         app,
         TRAY_ID_STATUS,
-        "WeRead 陪读助手 · 监听中 (Alt + 左键)",
+        format!("WeRead 陪读助手 v{APP_VERSION} · 监听中 (Alt + 左键)"),
         false,
         None::<&str>,
     )?;
@@ -713,7 +717,9 @@ fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
 
     TrayIconBuilder::new()
         .icon(icon)
-        .tooltip("WeRead AI Companion · 按住 Alt + 左键点击段落")
+        .tooltip(format!(
+            "WeRead AI Companion v{APP_VERSION} · 按住 Alt + 左键点击段落"
+        ))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| match event.id().as_ref() {

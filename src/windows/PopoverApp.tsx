@@ -12,7 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { QuoteHeader } from "../components/QuoteHeader";
-import type { SelectionPayload } from "../types/capture";
+import type { CompanionStatus, SelectionPayload } from "../types/capture";
 
 const PHASE2_QUICK_CHIPS = [
   "通俗解释",
@@ -23,6 +23,7 @@ const PHASE2_QUICK_CHIPS = [
 ];
 
 export function PopoverApp() {
+  const [appVersion, setAppVersion] = useState<string>("0.1.0");
   const [selection, setSelection] = useState<SelectionPayload | null>(null);
   const [editedText, setEditedText] = useState<string>("");
   const [draftQuestion, setDraftQuestion] = useState<string>("");
@@ -30,6 +31,12 @@ export function PopoverApp() {
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+
+    invoke<CompanionStatus>("get_companion_status")
+      .then((status) => {
+        if (status?.app_version) setAppVersion(status.app_version);
+      })
+      .catch(() => {});
 
     invoke<SelectionPayload | null>("get_latest_selection")
       .then((initial) => {
@@ -111,7 +118,7 @@ export function PopoverApp() {
                 WeRead 陪读助手
               </span>
               <span className="rounded bg-blue-50 px-1.5 py-0.2 text-[10px] font-medium text-blue-700">
-                Phase 1
+                v{appVersion}
               </span>
             </div>
             {selection?.window_title && (

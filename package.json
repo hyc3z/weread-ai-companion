@@ -7,7 +7,13 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "version:get": "node scripts/version.mjs get",
+    "version:bump": "node scripts/version.mjs bump",
+    "version:sync": "node scripts/version.mjs sync",
+    "version:check": "node scripts/version.mjs check",
+    "package:artifacts": "node scripts/package-portable.mjs",
+    "build:release": "node scripts/version.mjs sync --quiet && tauri build && node scripts/package-portable.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",
