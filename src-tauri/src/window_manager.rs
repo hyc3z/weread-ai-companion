@@ -2,7 +2,9 @@ use anyhow::Result;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
 
 use crate::capture::TargetWindowInfo;
-use crate::context_store::{OverlayPayload, SelectionPayload};
+use crate::context_store::{
+    OverlayBlock, OverlayPayload, SelectedBlock, SelectionMode, SelectionPayload,
+};
 use crate::ocr::Rect;
 use crate::paragraph_cluster::{ColumnSide, ParagraphHit};
 
@@ -12,7 +14,7 @@ pub const EVENT_OVERLAY_UPDATED: &str = "companion://overlay";
 /// Default logical size for the Popover window when anchoring before user resizes.
 pub const DEFAULT_POPOVER_WIDTH_LOGICAL: f64 = 440.0;
 pub const DEFAULT_POPOVER_HEIGHT_LOGICAL: f64 = 440.0;
-/// Visual padding (in logical CSS pixels) around the highlighted paragraph in the Overlay window.
+/// Visual padding (in logical CSS pixels) around the highlighted regions in the Overlay window.
 pub const OVERLAY_PADDING_CSS: f64 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -23,44 +25,105 @@ pub struct PhysicalWindowBox {
     pub height: u32,
 }
 
-/// Compute the Overlay window's physical screen geometry and CSS-relative highlight rectangles.
+/// Compute the Overlay window's physical screen geometry and CSS-relative highlight rectangles
+/// for a single `ParagraphHit` (convenience wrapper over `compute_multi_overlay_layout`).
 pub fn compute_overlay_layout(
     window_origin_phys: (f64, f64),
     hit: &ParagraphHit,
     scale_factor: f64,
 ) -> (PhysicalWindowBox, OverlayPayload) {
+    let block = SelectedBlock {
+        block_id: 1,
+        page_rev: 1,
+        on_current_page: true,
+        column: hit.column,
+        line_range: hit.line_range,
+        column_line_count: hit.column_line_count,
+        hit_line_index: hit.hit_line_index,
+        paragraph_text: hit.paragraph_text.clone(),
+        paragraph_bbox: hit.paragraph_bbox,
+        line_bboxes: hit.line_bboxes.clone(),
+        is_auto_stitched: false,
+    };
+    compute_multi_overlay_layout(
+        window_origin_phys,
+        &[block],
+        &[],
+        SelectionMode::Paragraph,
+        scale_factor,
+    )
+    .expect("single valid ParagraphHit always yields an overlay layout")
+}
+
+/// Compute the Overlay window's physical screen geometry and CSS-relative highlight rectangles
+/// covering the bounding union of all current-page `blocks` and `focus_rects_img`.
+pub fn compute_multi_overlay_layout(
+    window_origin_phys: (f64, f64),
+    blocks: &[SelectedBlock],
+    focus_rects_img: &[Rect],
+    mode: SelectionMode,
+    scale_factor: f64,
+) -> Option<(PhysicalWindowBox, OverlayPayload)> {
+    let (ox, oy) = window_origin_phys;
+    let current_blocks: Vec<&SelectedBlock> =
+        blocks.iter().filter(|b| b.on_current_page).collect();
+
+    let mut union_screen: Option<Rect> = None;
+    for blk in &current_blocks {
+        let s = blk.paragraph_bbox.offset(ox, oy);
+        union_screen = Some(match union_screen {
+            Some(acc) => acc.union(&s),
+            None => s,
+        });
+    }
+    for fr in focus_rects_img {
+        let s = fr.offset(ox, oy);
+        union_screen = Some(match union_screen {
+            Some(acc) => acc.union(&s),
+            None => s,
+        });
+    }
+
+    let union_screen = union_screen?;
     let scale = scale_factor.max(0.5);
     let pad_phys = (OVERLAY_PADDING_CSS * scale).round();
 
-    let outer_screen = hit
-        .paragraph_bbox
-        .offset(window_origin_phys.0, window_origin_phys.1);
+    let win_x = (union_screen.x1 - pad_phys).floor();
+    let win_y = (union_screen.y1 - pad_phys).floor();
+    let win_w = (union_screen.width() + pad_phys * 2.0).ceil().max(24.0);
+    let win_h = (union_screen.height() + pad_phys * 2.0).ceil().max(24.0);
 
-    let win_x = (outer_screen.x1 - pad_phys).floor();
-    let win_y = (outer_screen.y1 - pad_phys).floor();
-    let win_w = (outer_screen.width() + pad_phys * 2.0).ceil().max(24.0);
-    let win_h = (outer_screen.height() + pad_phys * 2.0).ceil().max(24.0);
+    let to_css = |r: &Rect| -> Rect {
+        let s = r.offset(ox, oy);
+        Rect::new(
+            (s.x1 - win_x) / scale,
+            (s.y1 - win_y) / scale,
+            (s.x2 - win_x) / scale,
+            (s.y2 - win_y) / scale,
+        )
+    };
 
+    let mut overlay_blocks = Vec::with_capacity(current_blocks.len());
+    let mut flat_lines = Vec::new();
+    for blk in &current_blocks {
+        let line_rects_css: Vec<Rect> = blk.line_bboxes.iter().map(&to_css).collect();
+        flat_lines.extend_from_slice(&line_rects_css);
+        overlay_blocks.push(OverlayBlock {
+            block_id: blk.block_id,
+            column: blk.column,
+            is_auto_stitched: blk.is_auto_stitched,
+            outer_rect_css: to_css(&blk.paragraph_bbox),
+            line_rects_css,
+        });
+    }
+
+    let focus_rects_css: Vec<Rect> = focus_rects_img.iter().map(&to_css).collect();
     let outer_rect_css = Rect::new(
-        (outer_screen.x1 - win_x) / scale,
-        (outer_screen.y1 - win_y) / scale,
-        (outer_screen.x2 - win_x) / scale,
-        (outer_screen.y2 - win_y) / scale,
+        (union_screen.x1 - win_x) / scale,
+        (union_screen.y1 - win_y) / scale,
+        (union_screen.x2 - win_x) / scale,
+        (union_screen.y2 - win_y) / scale,
     );
-
-    let line_rects_css = hit
-        .line_bboxes
-        .iter()
-        .map(|lb| {
-            let s = lb.offset(window_origin_phys.0, window_origin_phys.1);
-            Rect::new(
-                (s.x1 - win_x) / scale,
-                (s.y1 - win_y) / scale,
-                (s.x2 - win_x) / scale,
-                (s.y2 - win_y) / scale,
-            )
-        })
-        .collect();
 
     let phys_box = PhysicalWindowBox {
         x: win_x as i32,
@@ -71,9 +134,75 @@ pub fn compute_overlay_layout(
 
     let payload = OverlayPayload {
         visible: true,
+        mode,
         padding_css: OVERLAY_PADDING_CSS,
-        line_rects_css,
+        blocks: overlay_blocks,
+        focus_rects_css,
+        drag_preview_rect_css: None,
+        line_rects_css: flat_lines,
         outer_rect_css,
+    };
+
+    Some((phys_box, payload))
+}
+
+/// Compute Overlay window geometry and payload for a live `Alt + Drag` selection preview box.
+pub fn compute_drag_preview_layout(
+    start_x: i32,
+    start_y: i32,
+    current_x: i32,
+    current_y: i32,
+    scale_factor: f64,
+) -> (PhysicalWindowBox, OverlayPayload) {
+    let scale = scale_factor.max(0.5);
+    let pad_phys = (OVERLAY_PADDING_CSS * scale).round();
+    let min_span = (14.0 * scale).round();
+
+    let mut x1 = start_x.min(current_x) as f64;
+    let mut x2 = start_x.max(current_x) as f64;
+    let mut y1 = start_y.min(current_y) as f64;
+    let mut y2 = start_y.max(current_y) as f64;
+
+    // Ensure near-horizontal single-line drags still show a clearly visible band.
+    if (x2 - x1) < min_span {
+        let mid = (x1 + x2) * 0.5;
+        x1 = mid - min_span * 0.5;
+        x2 = mid + min_span * 0.5;
+    }
+    if (y2 - y1) < min_span {
+        let mid = (y1 + y2) * 0.5;
+        y1 = mid - min_span * 0.5;
+        y2 = mid + min_span * 0.5;
+    }
+
+    let win_x = (x1 - pad_phys).floor();
+    let win_y = (y1 - pad_phys).floor();
+    let win_w = ((x2 - x1) + pad_phys * 2.0).ceil().max(24.0);
+    let win_h = ((y2 - y1) + pad_phys * 2.0).ceil().max(24.0);
+
+    let drag_rect_css = Rect::new(
+        (x1 - win_x) / scale,
+        (y1 - win_y) / scale,
+        (x2 - win_x) / scale,
+        (y2 - win_y) / scale,
+    );
+
+    let phys_box = PhysicalWindowBox {
+        x: win_x as i32,
+        y: win_y as i32,
+        width: win_w as u32,
+        height: win_h as u32,
+    };
+
+    let payload = OverlayPayload {
+        visible: true,
+        mode: SelectionMode::Span,
+        padding_css: OVERLAY_PADDING_CSS,
+        blocks: Vec::new(),
+        focus_rects_css: Vec::new(),
+        drag_preview_rect_css: Some(drag_rect_css),
+        line_rects_css: Vec::new(),
+        outer_rect_css: drag_rect_css,
     };
 
     (phys_box, payload)
@@ -171,25 +300,13 @@ pub fn configure_overlay_window(app: &AppHandle) {
     }
 }
 
-/// Position and show the transparent click-through Overlay over the matched paragraph
-/// without stealing focus from the Popover or target reading application.
-pub fn show_overlay_for_hit(
-    app: &AppHandle,
-    window_info: &TargetWindowInfo,
-    hit: &ParagraphHit,
-) -> Result<OverlayPayload> {
-    let (phys_box, payload) = compute_overlay_layout(
-        (window_info.window_rect.x1, window_info.window_rect.y1),
-        hit,
-        window_info.scale_factor,
-    );
-
+fn apply_overlay_window(app: &AppHandle, phys_box: PhysicalWindowBox, payload: &OverlayPayload) {
     if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = overlay.set_ignore_cursor_events(true);
         // Set position first so Windows resolves the target monitor's DPI before sizing.
         let _ = overlay.set_position(PhysicalPosition::new(phys_box.x, phys_box.y));
         let _ = overlay.set_size(PhysicalSize::new(phys_box.width, phys_box.height));
-        let _ = overlay.emit(EVENT_OVERLAY_UPDATED, &payload);
+        let _ = overlay.emit(EVENT_OVERLAY_UPDATED, payload);
 
         #[cfg(windows)]
         {
@@ -208,8 +325,62 @@ pub fn show_overlay_for_hit(
             let _ = overlay.show();
         }
     }
+}
 
+/// Position and show the transparent click-through Overlay over a single matched paragraph
+/// without stealing focus from the Popover or target reading application.
+pub fn show_overlay_for_hit(
+    app: &AppHandle,
+    window_info: &TargetWindowInfo,
+    hit: &ParagraphHit,
+) -> Result<OverlayPayload> {
+    let (phys_box, payload) = compute_overlay_layout(
+        (window_info.window_rect.x1, window_info.window_rect.y1),
+        hit,
+        window_info.scale_factor,
+    );
+    apply_overlay_window(app, phys_box, &payload);
     Ok(payload)
+}
+
+/// Position and show the transparent click-through Overlay over multiple stacked/stitched blocks
+/// and optional focused word/sentence rectangles on the current page.
+/// Hides the Overlay and returns `Ok(None)` when no active block belongs to the current page.
+pub fn show_overlay_for_selection(
+    app: &AppHandle,
+    window_info: &TargetWindowInfo,
+    blocks: &[SelectedBlock],
+    focus_rects_img: &[Rect],
+    mode: SelectionMode,
+) -> Result<Option<OverlayPayload>> {
+    let Some((phys_box, payload)) = compute_multi_overlay_layout(
+        (window_info.window_rect.x1, window_info.window_rect.y1),
+        blocks,
+        focus_rects_img,
+        mode,
+        window_info.scale_factor,
+    ) else {
+        hide_overlay(app);
+        return Ok(None);
+    };
+
+    apply_overlay_window(app, phys_box, &payload);
+    Ok(Some(payload))
+}
+
+/// Show a lightweight live translucent selection box during `Alt + Left Drag`.
+pub fn show_drag_preview_overlay(
+    app: &AppHandle,
+    start_x: i32,
+    start_y: i32,
+    current_x: i32,
+    current_y: i32,
+    scale_factor: f64,
+) -> OverlayPayload {
+    let (phys_box, payload) =
+        compute_drag_preview_layout(start_x, start_y, current_x, current_y, scale_factor);
+    apply_overlay_window(app, phys_box, &payload);
+    payload
 }
 
 /// Hide the Overlay highlight window.
@@ -217,7 +388,11 @@ pub fn hide_overlay(app: &AppHandle) {
     if let Some(overlay) = app.get_webview_window("overlay") {
         let empty = OverlayPayload {
             visible: false,
+            mode: SelectionMode::Paragraph,
             padding_css: OVERLAY_PADDING_CSS,
+            blocks: Vec::new(),
+            focus_rects_css: Vec::new(),
+            drag_preview_rect_css: None,
             line_rects_css: Vec::new(),
             outer_rect_css: Rect::new(0.0, 0.0, 0.0, 0.0),
         };
@@ -338,5 +513,101 @@ mod tests {
         assert!((payload.outer_rect_css.x1 - OVERLAY_PADDING_CSS).abs() < 1e-6);
         assert!((payload.outer_rect_css.y1 - OVERLAY_PADDING_CSS).abs() < 1e-6);
         assert_eq!(payload.line_rects_css.len(), 2);
+        assert_eq!(payload.blocks.len(), 1);
+    }
+
+    #[test]
+    fn multi_block_and_focus_span_overlay_layout_covers_union_on_high_dpi() {
+        let off_page_block = SelectedBlock {
+            block_id: 1,
+            page_rev: 1,
+            on_current_page: false,
+            column: ColumnSide::Left,
+            line_range: (0, 0),
+            column_line_count: 5,
+            hit_line_index: 0,
+            paragraph_text: "前页保留段落".into(),
+            paragraph_bbox: Rect::new(10.0, 10.0, 200.0, 40.0),
+            line_bboxes: vec![Rect::new(10.0, 10.0, 200.0, 40.0)],
+            is_auto_stitched: false,
+        };
+        let left_block = SelectedBlock {
+            block_id: 2,
+            page_rev: 2,
+            on_current_page: true,
+            column: ColumnSide::Left,
+            line_range: (4, 5),
+            column_line_count: 6,
+            hit_line_index: 5,
+            paragraph_text: "左栏末段内容".into(),
+            paragraph_bbox: Rect::new(80.0, 500.0, 520.0, 580.0),
+            line_bboxes: vec![
+                Rect::new(80.0, 500.0, 520.0, 534.0),
+                Rect::new(80.0, 546.0, 520.0, 580.0),
+            ],
+            is_auto_stitched: false,
+        };
+        let right_block = SelectedBlock {
+            block_id: 3,
+            page_rev: 2,
+            on_current_page: true,
+            column: ColumnSide::Right,
+            line_range: (0, 1),
+            column_line_count: 6,
+            hit_line_index: 0,
+            paragraph_text: "右栏续接段内容。".into(),
+            paragraph_bbox: Rect::new(680.0, 100.0, 1120.0, 180.0),
+            line_bboxes: vec![
+                Rect::new(680.0, 100.0, 1120.0, 134.0),
+                Rect::new(680.0, 146.0, 960.0, 180.0),
+            ],
+            is_auto_stitched: true,
+        };
+        let focus_rects = vec![
+            Rect::new(260.0, 546.0, 520.0, 580.0),
+            Rect::new(680.0, 100.0, 920.0, 134.0),
+        ];
+
+        // 150% DPI scaling with window origin (100, 50)
+        let (phys_box, payload) = compute_multi_overlay_layout(
+            (100.0, 50.0),
+            &[off_page_block, left_block, right_block],
+            &focus_rects,
+            SelectionMode::Span,
+            1.5,
+        )
+        .expect("should compute multi-block layout");
+
+        // Off-page block must be excluded from Overlay blocks and union geometry.
+        assert_eq!(payload.blocks.len(), 2);
+        assert_eq!(payload.mode, SelectionMode::Span);
+        assert_eq!(payload.focus_rects_css.len(), 2);
+
+        // Union spans x=[180..1220], y=[150..630] in screen coords; pad_phys = 15.
+        assert_eq!(phys_box.x, 165);
+        assert_eq!(phys_box.y, 135);
+        assert_eq!(phys_box.width, 1070);
+        assert_eq!(phys_box.height, 510);
+
+        // Verify left block CSS coordinates relative to win_x=165, win_y=135 at scale=1.5
+        let b_left = &payload.blocks[0];
+        assert!((b_left.outer_rect_css.x1 - 10.0).abs() < 1e-6); // (180 - 165) / 1.5 = 10
+        assert!((b_left.outer_rect_css.y1 - 276.666666).abs() < 1e-3); // (550 - 135) / 1.5
+        // Verify right block & focus rect CSS coordinates
+        let b_right = &payload.blocks[1];
+        assert!(b_right.is_auto_stitched);
+        assert!((b_right.outer_rect_css.y1 - 10.0).abs() < 1e-6); // (150 - 135) / 1.5 = 10
+        assert!((payload.focus_rects_css[1].x1 - (780.0 - 165.0) / 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn drag_preview_layout_enforces_minimum_visible_band_at_high_dpi() {
+        // Horizontal drag with dy=0 at 200% DPI should still produce a visible vertical band.
+        let (phys_box, payload) = compute_drag_preview_layout(400, 300, 620, 300, 2.0);
+        assert!(payload.visible);
+        let drag = payload.drag_preview_rect_css.expect("drag preview rect");
+        assert!(drag.width() >= 109.0);
+        assert!(drag.height() >= 13.5);
+        assert!(phys_box.height >= 40);
     }
 }

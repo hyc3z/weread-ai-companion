@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 
-use super::{join_ocr_tokens, CapturedImage, OcrEngine, OcrLine, Rect};
+use super::{join_ocr_tokens, CapturedImage, OcrEngine, OcrLine, OcrWord, Rect};
 
 /// Zero-dependency Windows built-in OCR engine backed by `Windows.Media.Ocr`.
 pub struct WinOcrEngine {
@@ -183,12 +183,14 @@ impl OcrEngine for WinOcrEngine {
                 }
 
                 let mut word_texts = Vec::with_capacity(word_count as usize);
+                let mut line_words = Vec::with_capacity(word_count as usize);
                 let mut union_rect: Option<Rect> = None;
 
                 for w in 0..word_count {
                     let word = words.GetAt(w)?;
                     let txt = word.Text()?.to_string();
-                    if txt.trim().is_empty() {
+                    let trimmed = txt.trim();
+                    if trimmed.is_empty() {
                         continue;
                     }
                     let wr = word.BoundingRect()?;
@@ -203,8 +205,12 @@ impl OcrEngine for WinOcrEngine {
                             Some(acc) => acc.union(&rect),
                             None => rect,
                         });
+                        line_words.push(OcrWord {
+                            text: trimmed.to_string(),
+                            bbox: rect.scale(scale_x, scale_y),
+                        });
                     }
-                    word_texts.push(txt);
+                    word_texts.push(trimmed.to_string());
                 }
 
                 let Some(bbox) = union_rect else {
@@ -214,12 +220,14 @@ impl OcrEngine for WinOcrEngine {
                 if text.trim().is_empty() {
                     continue;
                 }
+                line_words.sort_by(|a, b| a.bbox.x1.total_cmp(&b.bbox.x1));
 
                 out.push(OcrLine {
                     text,
                     bbox: bbox.scale(scale_x, scale_y),
                     // Windows.Media.Ocr does not expose per-line confidence scores.
                     score: 0.92,
+                    words: line_words,
                 });
             }
 
@@ -382,6 +390,10 @@ mod tests {
             engine.language(),
             raw_lines.len(),
             raw_lines
+        );
+        assert!(
+            raw_lines.iter().all(|l| !l.words.is_empty()),
+            "WinOcrEngine should preserve word-level bounding boxes on every recognized line"
         );
 
         let cfg = ClusterConfig::default();

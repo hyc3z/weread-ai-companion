@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   BookOpen,
   Layers,
+  Layers2,
   Pin,
   PinOff,
   Send,
@@ -25,9 +26,22 @@ const PHASE2_QUICK_CHIPS = [
 export function PopoverApp() {
   const [appVersion, setAppVersion] = useState<string>("0.1.0");
   const [selection, setSelection] = useState<SelectionPayload | null>(null);
+  const [appendMode, setAppendMode] = useState<boolean>(false);
+  const [autoStitch, setAutoStitch] = useState<boolean>(true);
   const [editedText, setEditedText] = useState<string>("");
   const [draftQuestion, setDraftQuestion] = useState<string>("");
   const [showContextPreview, setShowContextPreview] = useState(false);
+
+  const syncSelection = (payload: SelectionPayload) => {
+    setSelection(payload);
+    setAppendMode(payload.append_mode);
+    setAutoStitch(payload.auto_stitch_cross_column);
+    setEditedText(
+      payload.selection_mode === "span" && payload.focus_text
+        ? payload.focus_text
+        : payload.block_context || payload.paragraph_text,
+    );
+  };
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -35,21 +49,23 @@ export function PopoverApp() {
     invoke<CompanionStatus>("get_companion_status")
       .then((status) => {
         if (status?.app_version) setAppVersion(status.app_version);
+        if (typeof status?.append_mode === "boolean") setAppendMode(status.append_mode);
+        if (typeof status?.auto_stitch_cross_column === "boolean") {
+          setAutoStitch(status.auto_stitch_cross_column);
+        }
       })
       .catch(() => {});
 
     invoke<SelectionPayload | null>("get_latest_selection")
       .then((initial) => {
         if (initial) {
-          setSelection(initial);
-          setEditedText(initial.paragraph_text);
+          syncSelection(initial);
         }
       })
       .catch(() => {});
 
     listen<SelectionPayload>("companion://selection", (event) => {
-      setSelection(event.payload);
-      setEditedText(event.payload.paragraph_text);
+      syncSelection(event.payload);
       setShowContextPreview(false);
     }).then((fn) => {
       unlisten = fn;
@@ -74,9 +90,35 @@ export function PopoverApp() {
       pinned: nextPinned,
     }).catch(() => null);
     if (updated) {
-      setSelection(updated);
+      syncSelection(updated);
     } else if (selection) {
       setSelection({ ...selection, pinned: nextPinned });
+    }
+  };
+
+  const handleToggleAppendMode = async () => {
+    const next = !appendMode;
+    setAppendMode(next);
+    const updated = await invoke<SelectionPayload | null>("set_append_mode", {
+      enabled: next,
+    }).catch(() => null);
+    if (updated) {
+      syncSelection(updated);
+    } else if (selection) {
+      setSelection({ ...selection, append_mode: next });
+    }
+  };
+
+  const handleToggleAutoStitch = async () => {
+    const next = !autoStitch;
+    setAutoStitch(next);
+    const updated = await invoke<SelectionPayload | null>("set_auto_stitch", {
+      enabled: next,
+    }).catch(() => null);
+    if (updated) {
+      syncSelection(updated);
+    } else if (selection) {
+      setSelection({ ...selection, auto_stitch_cross_column: next });
     }
   };
 
@@ -90,8 +132,32 @@ export function PopoverApp() {
       deltaBottom,
     }).catch(() => null);
     if (updated) {
-      setSelection(updated);
-      setEditedText(updated.paragraph_text);
+      syncSelection(updated);
+    }
+  };
+
+  const handleRemoveBlock = async (blockId: number) => {
+    const updated = await invoke<SelectionPayload | null>("remove_selected_block", {
+      blockId,
+    }).catch(() => null);
+    if (updated) {
+      syncSelection(updated);
+    }
+  };
+
+  const handleClearStackedBlocks = async () => {
+    const updated = await invoke<SelectionPayload | null>("clear_stacked_blocks").catch(() => null);
+    if (updated) {
+      syncSelection(updated);
+    }
+  };
+
+  const handleSetFocusSpan = async (focusText: string | null) => {
+    const updated = await invoke<SelectionPayload | null>("set_focus_span", {
+      focusText,
+    }).catch(() => null);
+    if (updated) {
+      syncSelection(updated);
     }
   };
 
@@ -100,6 +166,13 @@ export function PopoverApp() {
   };
 
   const pinned = selection?.pinned ?? false;
+  const isSpanMode = selection?.selection_mode === "span" && Boolean(selection.focus_text);
+  const blockContextLen = (selection?.block_context || selection?.paragraph_text || "").length;
+  const questionPlaceholder = isSpanMode
+    ? `针对聚焦词句（${editedText.length} 字，附带 ${blockContextLen} 字所属段落上下文）提问（Phase 2）...`
+    : `针对当前选段（${editedText.length} 字${
+        (selection?.blocks?.length ?? 0) > 1 ? `，共 ${selection!.blocks.length} 块` : ""
+      }）输入问题（Phase 2）...`;
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white/96 text-slate-800 shadow-2xl backdrop-blur-xl">
@@ -132,6 +205,23 @@ export function PopoverApp() {
         <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
+            onClick={handleToggleAppendMode}
+            title={
+              appendMode
+                ? "叠加模式已开启：普通 Alt+左键也会追加段落（点击关闭）"
+                : "开启叠加模式：普通 Alt+左键自动叠加段落，无需按 Shift"
+            }
+            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10.5px] font-medium transition ${
+              appendMode
+                ? "border-emerald-300 bg-emerald-500/15 text-emerald-800 hover:bg-emerald-500/25"
+                : "border-slate-200/80 bg-white/70 text-slate-500 hover:bg-slate-100 hover:text-slate-700"
+            }`}
+          >
+            <Layers2 className="h-3 w-3" />
+            叠加{appendMode ? "中" : ""}
+          </button>
+          <button
+            type="button"
             onClick={handleTogglePin}
             title={pinned ? "取消固定（点击外部自动收起）" : "固定窗口（Pin）"}
             className={`rounded-lg p-1.5 transition ${
@@ -154,18 +244,21 @@ export function PopoverApp() {
       </header>
 
       {/* Main Scrollable Content */}
-      <main className="companion-scroll flex-1 space-y-3 overflow-y-auto px-3.5 py-3">
+      <main className="companion-scroll flex-1 space-y-2.5 overflow-y-auto px-3.5 py-3">
         {!selection ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 py-8 text-center">
             <div className="rounded-full bg-amber-100 p-3 text-amber-600">
               <BookOpen className="h-5 w-5" />
             </div>
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               <p className="text-sm font-medium text-slate-700">
-                按住 <kbd className="rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 text-xs">Alt</kbd> + 左键点击任意段落
+                <kbd className="rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 text-xs">
+                  Alt
+                </kbd>{" "}
+                + 左键点击取整段 · 拖拽精准划词
               </p>
               <p className="text-xs text-slate-400">
-                自动拦截防误触翻页 · 本地 OCR 双栏聚类 · 即时高亮原段
+                Alt+Shift+点多段/跨页叠加 · 跨栏断句自动续接 · 本地 OCR 零入侵
               </p>
             </div>
             <button
@@ -187,23 +280,29 @@ export function PopoverApp() {
             <QuoteHeader
               selection={selection}
               onAdjustLines={handleAdjustLines}
+              onRemoveBlock={handleRemoveBlock}
+              onClearStackedBlocks={handleClearStackedBlocks}
+              onSetFocusSpan={handleSetFocusSpan}
+              onToggleAutoStitch={handleToggleAutoStitch}
               onTextEdited={setEditedText}
             />
 
-            {/* Three-layer context status bar (prepared for Phase 2 AI Q&A) */}
+            {/* Four-layer context status bar (prepared for Phase 2 AI Q&A) */}
             <div className="rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2 text-[11px] text-slate-500">
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 font-medium text-slate-600">
                   <Layers className="h-3.5 w-3.5 text-teal-600" />
-                  整页上下文 {selection.page_context_chars} 字 · 近页缓存 {selection.recent_pages_count} 页
+                  {isSpanMode
+                    ? `四层上下文 · 词句 ${editedText.length} → 段落 ${blockContextLen} → 整页 ${selection.page_context_chars} 字 · 近页 ${selection.recent_pages_count}`
+                    : `整页上下文 ${selection.page_context_chars} 字 · 近页缓存 ${selection.recent_pages_count} 页`}
                 </span>
                 {selection.page_context_preview && (
                   <button
                     type="button"
                     onClick={() => setShowContextPreview((v) => !v)}
-                    className="text-blue-600 hover:underline"
+                    className="shrink-0 text-blue-600 hover:underline"
                   >
-                    {showContextPreview ? "收起预览" : "查看页内上下文"}
+                    {showContextPreview ? "收起预览" : "页内上下文"}
                   </button>
                 )}
               </div>
@@ -242,7 +341,7 @@ export function PopoverApp() {
                   type="text"
                   value={draftQuestion}
                   onChange={(e) => setDraftQuestion(e.target.value)}
-                  placeholder={`针对该段（${editedText.length} 字）输入问题（Phase 2 启用发送）...`}
+                  placeholder={questionPlaceholder}
                   className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 placeholder:text-slate-400 focus:border-blue-400 focus:outline-none"
                 />
                 <button
@@ -263,7 +362,7 @@ export function PopoverApp() {
               {selection.status === "no_text_hit" ? "未命中正文段落" : "取段过程出现异常"}
             </div>
             <p className="leading-relaxed text-amber-800/90">
-              {selection.message ?? "请确认按住 Alt 并直接左键点击在正文文字区域。"}
+              {selection.message ?? "请确认按住 Alt 并直接左键点击或拖拽在正文文字区域。"}
             </p>
             {selection.possibly_elevated && (
               <p className="mt-2 rounded-lg bg-amber-100/80 px-2.5 py-1.5 text-[11px] text-amber-900">
@@ -277,7 +376,7 @@ export function PopoverApp() {
       {/* Footer Status Bar */}
       <footer className="flex shrink-0 items-center justify-between border-t border-slate-100 bg-slate-50/80 px-3.5 py-1.5 text-[10.5px] text-slate-400">
         <span>OCR：{selection?.ocr_engine ?? "Windows.Media.Ocr"}</span>
-        <span>Esc 隐藏 · Alt + 左键切换段落</span>
+        <span>Alt+点 整段 · Alt+拖 划词 · Alt+Shift+点 叠加</span>
       </footer>
     </div>
   );

@@ -17,10 +17,10 @@ use tokio::sync::mpsc;
 
 use crate::capture::{CaptureMethod, FrameFingerprint, TargetWindowInfo};
 use crate::context_store::{
-    CachedPage, ContextStore, OverlayPayload, SelectionPayload, SelectionStatus,
+    CachedPage, ContextStore, OverlayPayload, SelectionMode, SelectionPayload, SelectionStatus,
 };
 use crate::input_hook::{
-    ClickTriggerEvent, HookFilterConfig, HookSharedState, MouseHookHandle, WindowFilterMode,
+    HookFilterConfig, HookGestureEvent, HookSharedState, MouseHookHandle, WindowFilterMode,
 };
 use crate::ocr::{OcrEngine, OcrLine, Rect};
 use crate::paragraph_cluster::{ColumnSide, PageIndex};
@@ -30,6 +30,8 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const TRAY_ID_STATUS: &str = "status";
 const TRAY_ID_TOGGLE: &str = "toggle_hook";
 const TRAY_ID_FILTER: &str = "toggle_filter";
+const TRAY_ID_APPEND: &str = "toggle_append_mode";
+const TRAY_ID_STITCH: &str = "toggle_auto_stitch";
 const TRAY_ID_DEMO: &str = "demo_selection";
 const TRAY_ID_HIDE: &str = "hide_windows";
 const TRAY_ID_QUIT: &str = "quit";
@@ -42,6 +44,8 @@ pub struct CompanionStatus {
     pub ocr_engine: String,
     pub recent_pages_count: usize,
     pub pinned: bool,
+    pub append_mode: bool,
+    pub auto_stitch_cross_column: bool,
 }
 
 pub struct AppState {
@@ -56,6 +60,8 @@ pub struct AppState {
     pub tray_toggle_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     pub tray_filter_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     pub tray_status_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    pub tray_append_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    pub tray_stitch_item: Mutex<Option<MenuItem<tauri::Wry>>>,
 }
 
 fn now_ms() -> u64 {
@@ -78,11 +84,16 @@ fn truncate_preview(text: &str, max_chars: usize) -> String {
 fn refresh_tray_labels(state: &AppState) {
     let enabled = state.hook_shared.is_enabled();
     let filter_mode = state.hook_shared.filter_config().mode;
+    let (append_mode, auto_stitch) = state
+        .store
+        .lock()
+        .map(|s| (s.is_append_mode(), s.is_auto_stitch()))
+        .unwrap_or((false, true));
 
     if let Ok(guard) = state.tray_status_item.lock() {
         if let Some(item) = guard.as_ref() {
             let label = if enabled {
-                format!("WeRead 陪读助手 v{APP_VERSION} · 监听中 (Alt + 左键)")
+                format!("WeRead 陪读助手 v{APP_VERSION} · 监听中 (Alt+点 / Alt+拖 / Alt+Shift+点)")
             } else {
                 format!("WeRead 陪读助手 v{APP_VERSION} · 已暂停")
             };
@@ -92,9 +103,9 @@ fn refresh_tray_labels(state: &AppState) {
     if let Ok(guard) = state.tray_toggle_item.lock() {
         if let Some(item) = guard.as_ref() {
             let _ = item.set_text(if enabled {
-                "暂停 Alt+左键取段"
+                "暂停 Alt 全局取段/划词"
             } else {
-                "启用 Alt+左键取段"
+                "启用 Alt 全局取段/划词"
             });
         }
     }
@@ -106,6 +117,57 @@ fn refresh_tray_labels(state: &AppState) {
             });
         }
     }
+    if let Ok(guard) = state.tray_append_item.lock() {
+        if let Some(item) = guard.as_ref() {
+            let _ = item.set_text(if append_mode {
+                "叠加模式：已开启（Alt+左键自动叠加）"
+            } else {
+                "叠加模式：已关闭（点击开启单手叠加）"
+            });
+        }
+    }
+    if let Ok(guard) = state.tray_stitch_item.lock() {
+        if let Some(item) = guard.as_ref() {
+            let _ = item.set_text(if auto_stitch {
+                "跨栏断句续接：已开启（点击关闭）"
+            } else {
+                "跨栏断句续接：已关闭（点击开启）"
+            });
+        }
+    }
+}
+
+fn sync_overlay_and_emit(app: &AppHandle, state: &Arc<AppState>) -> Option<SelectionPayload> {
+    let (payload, win_opt, blocks, focus_rects, mode) = {
+        let mut store = state.store.lock().ok()?;
+        let payload = store.sync_latest_selection()?;
+        let win_opt = store.current_page().map(|p| p.window.clone());
+        let blocks = store.selected_blocks().to_vec();
+        let focus_rects = store.focus_rects().to_vec();
+        let mode = store.selection_mode();
+        (payload, win_opt, blocks, focus_rects, mode)
+    };
+
+    state.last_shown_ms.store(now_ms(), Ordering::SeqCst);
+    if let Some(win) = win_opt {
+        if let Ok(overlay_opt) =
+            window_manager::show_overlay_for_selection(app, &win, &blocks, &focus_rects, mode)
+        {
+            if let Ok(mut store) = state.store.lock() {
+                store.set_latest_overlay(overlay_opt);
+            }
+        }
+    } else {
+        window_manager::hide_overlay(app);
+        if let Ok(mut store) = state.store.lock() {
+            store.set_latest_overlay(None);
+        }
+    }
+
+    if let Some(popover) = app.get_webview_window("popover") {
+        let _ = popover.emit(window_manager::EVENT_SELECTION_UPDATED, &payload);
+    }
+    Some(payload)
 }
 
 #[tauri::command]
@@ -120,11 +182,18 @@ fn get_latest_overlay(state: State<'_, Arc<AppState>>) -> Option<OverlayPayload>
 
 #[tauri::command]
 fn get_companion_status(state: State<'_, Arc<AppState>>) -> CompanionStatus {
-    let (recent_pages_count, pinned) = state
+    let (recent_pages_count, pinned, append_mode, auto_stitch_cross_column) = state
         .store
         .lock()
-        .map(|s| (s.recent_pages_count(), s.is_pinned()))
-        .unwrap_or((0, false));
+        .map(|s| {
+            (
+                s.recent_pages_count(),
+                s.is_pinned(),
+                s.is_append_mode(),
+                s.is_auto_stitch(),
+            )
+        })
+        .unwrap_or((0, false, false, true));
     CompanionStatus {
         app_version: APP_VERSION.to_string(),
         hook_enabled: state.hook_shared.is_enabled(),
@@ -132,6 +201,8 @@ fn get_companion_status(state: State<'_, Arc<AppState>>) -> CompanionStatus {
         ocr_engine: state.ocr_engine_name.clone(),
         recent_pages_count,
         pinned,
+        append_mode,
+        auto_stitch_cross_column,
     }
 }
 
@@ -152,6 +223,88 @@ fn set_popover_pinned(
         }
     }
     updated
+}
+
+#[tauri::command]
+fn set_append_mode(
+    enabled: bool,
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Option<SelectionPayload> {
+    let updated = {
+        let mut store = state.store.lock().ok()?;
+        store.set_append_mode(enabled);
+        store.latest_selection()
+    };
+    refresh_tray_labels(&state);
+    if let Some(ref payload) = updated {
+        if let Some(popover) = app.get_webview_window("popover") {
+            let _ = popover.emit(window_manager::EVENT_SELECTION_UPDATED, payload);
+        }
+    }
+    updated
+}
+
+#[tauri::command]
+fn set_auto_stitch(
+    enabled: bool,
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Option<SelectionPayload> {
+    let updated = {
+        let mut store = state.store.lock().ok()?;
+        store.set_auto_stitch(enabled);
+        store.latest_selection()
+    };
+    refresh_tray_labels(&state);
+    if let Some(ref payload) = updated {
+        if let Some(popover) = app.get_webview_window("popover") {
+            let _ = popover.emit(window_manager::EVENT_SELECTION_UPDATED, payload);
+        }
+    }
+    updated
+}
+
+#[tauri::command]
+fn remove_selected_block(
+    block_id: u64,
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Option<SelectionPayload> {
+    let removed = state
+        .store
+        .lock()
+        .ok()?
+        .remove_selected_block(block_id);
+    if !removed {
+        return state.store.lock().ok()?.latest_selection();
+    }
+    sync_overlay_and_emit(&app, &state)
+}
+
+#[tauri::command]
+fn clear_stacked_blocks(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Option<SelectionPayload> {
+    let ok = state.store.lock().ok()?.clear_stacked_blocks();
+    if !ok {
+        return state.store.lock().ok()?.latest_selection();
+    }
+    sync_overlay_and_emit(&app, &state)
+}
+
+#[tauri::command]
+fn set_focus_span(
+    focus_text: Option<String>,
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Option<SelectionPayload> {
+    let ok = state.store.lock().ok()?.set_focus_span(focus_text);
+    if !ok {
+        return state.store.lock().ok()?.latest_selection();
+    }
+    sync_overlay_and_emit(&app, &state)
 }
 
 #[tauri::command]
@@ -183,31 +336,11 @@ fn adjust_paragraph_lines(
     state: State<'_, Arc<AppState>>,
     app: AppHandle,
 ) -> Option<SelectionPayload> {
-    let (updated_hit, window_info, payload) = {
-        let mut store = state.store.lock().ok()?;
-        let (hit, win) = store.adjust_active_range(delta_top, delta_bottom)?;
-        let mut sel = store.latest_selection()?;
-        sel.id = store.next_seq();
-        sel.paragraph_text = hit.paragraph_text.clone();
-        sel.line_range = hit.line_range;
-        sel.column_line_count = hit.column_line_count;
-        store.set_latest_selection(sel.clone());
-        (hit, win, sel)
-    };
-
-    state.last_shown_ms.store(now_ms(), Ordering::SeqCst);
-    if let Ok(overlay_payload) = window_manager::show_overlay_for_hit(&app, &window_info, &updated_hit)
     {
-        if let Ok(mut store) = state.store.lock() {
-            store.set_latest_overlay(Some(overlay_payload));
-        }
+        let mut store = state.store.lock().ok()?;
+        store.adjust_active_range(delta_top, delta_bottom)?;
     }
-
-    if let Some(popover) = app.get_webview_window("popover") {
-        let _ = popover.emit(window_manager::EVENT_SELECTION_UPDATED, &payload);
-    }
-
-    Some(payload)
+    sync_overlay_and_emit(&app, &state)
 }
 
 #[tauri::command]
@@ -216,59 +349,69 @@ fn trigger_demo_selection(state: State<'_, Arc<AppState>>, app: AppHandle) {
 }
 
 /// Populate a realistic dual-column Chinese reading page demo so users can immediately verify
-/// Overlay highlighting, Popover layout, and `↑/↓` line-range adjustment from the system tray.
+/// Overlay highlighting, Popover layout, inline span focus, and `↑/↓` line-range adjustment.
 fn show_demo_selection(app: &AppHandle, state: &Arc<AppState>) {
     let demo_lines = vec![
         OcrLine {
             text: "第二章 深度阅读与主动提问".into(),
             bbox: Rect::new(80.0, 60.0, 420.0, 96.0),
             score: 0.99,
+            words: Vec::new(),
         },
         OcrLine {
             text: "真正的阅读从来不是单向的信息灌输，而是一场".into(),
             bbox: Rect::new(124.0, 122.0, 520.0, 146.0),
             score: 0.98,
+            words: Vec::new(),
         },
         OcrLine {
             text: "跨越时空的对话。当读者在某一段落停顿、追问并".into(),
             bbox: Rect::new(80.0, 156.0, 520.0, 180.0),
             score: 0.98,
+            words: Vec::new(),
         },
         OcrLine {
             text: "把新概念与既有经验建立连接时，知识才真正内化。".into(),
             bbox: Rect::new(80.0, 190.0, 512.0, 214.0),
             score: 0.98,
+            words: Vec::new(),
         },
         OcrLine {
             text: "在双栏电子书排版中，段落往往紧密排布并夹杂".into(),
             bbox: Rect::new(124.0, 226.0, 520.0, 250.0),
             score: 0.97,
+            words: Vec::new(),
         },
         OcrLine {
             text: "其他读者的热门划线。借助本地 OCR 与双栏聚类，".into(),
             bbox: Rect::new(80.0, 260.0, 520.0, 284.0),
             score: 0.97,
+            words: Vec::new(),
         },
         OcrLine {
-            text: "按住 Alt 左键点一下即可完整提取当前自然段。".into(),
-            bbox: Rect::new(80.0, 294.0, 460.0, 318.0),
+            text: "按住 Alt 左键点一下即可完整提取当前自然段，跨栏断".into(),
+            bbox: Rect::new(80.0, 294.0, 520.0, 318.0),
             score: 0.97,
+            words: Vec::new(),
         },
-        // Right column
+        // Right column (continues left column's final broken sentence seamlessly)
         OcrLine {
-            text: "右栏延续前文讨论：为什么上下文对陪读至关重要？".into(),
-            bbox: Rect::new(664.0, 122.0, 1080.0, 146.0),
+            text: "句也能自动无缝续接。此外按住 Alt 拖拽即可精准划词。".into(),
+            bbox: Rect::new(620.0, 122.0, 1080.0, 146.0),
             score: 0.98,
+            words: Vec::new(),
         },
         OcrLine {
             text: "因为书中随处可见“这种现象”“前者”等指代词，只".into(),
-            bbox: Rect::new(620.0, 156.0, 1080.0, 180.0),
+            bbox: Rect::new(664.0, 166.0, 1080.0, 190.0),
             score: 0.98,
+            words: Vec::new(),
         },
         OcrLine {
             text: "有同时携带整页与近页记忆，AI 才能给出精准解答。".into(),
-            bbox: Rect::new(620.0, 190.0, 1060.0, 214.0),
+            bbox: Rect::new(620.0, 200.0, 1060.0, 224.0),
             score: 0.98,
+            words: Vec::new(),
         },
     ];
 
@@ -310,7 +453,7 @@ fn show_demo_selection(app: &AppHandle, state: &Arc<AppState>) {
         possibly_elevated: false,
     };
 
-    let (hit, payload, pinned) = {
+    let (blocks, active_bbox, active_col, payload, pinned) = {
         let Ok(mut store) = state.store.lock() else {
             return;
         };
@@ -323,27 +466,41 @@ fn show_demo_selection(app: &AppHandle, state: &Arc<AppState>) {
             ocr_engine: format!("{} (演示)", state.ocr_engine_name),
             capture_method: CaptureMethod::WindowsGraphicsCapture,
         });
-        let Some(hit) = store.hit_current_page(260.0, 168.0) else {
+        let Some(blocks) = store.select_at_point(260.0, 270.0, false) else {
             return;
         };
+        let active = store
+            .active_current_page_block()
+            .cloned()
+            .or_else(|| blocks.last().cloned())
+            .unwrap();
         let page_ctx = store
             .current_page()
             .map(|p| p.page_index.page_context.clone())
             .unwrap_or_default();
+        let block_context = store.composed_block_context();
         let id = store.next_seq();
         let pinned = store.is_pinned();
         let payload = SelectionPayload {
             id,
             status: SelectionStatus::Matched,
-            message: Some("演示段落已就绪 · 在任意窗口按住 Alt + 左键即可实时取段".into()),
-            paragraph_text: hit.paragraph_text.clone(),
+            message: Some(
+                "演示段落已就绪（展示跨栏自动续接）· 可在下方原文直接划选词句体验聚焦".into(),
+            ),
+            selection_mode: store.selection_mode(),
+            focus_text: None,
+            block_context: block_context.clone(),
+            paragraph_text: block_context,
+            blocks: store.block_summaries(),
             page_context_preview: truncate_preview(&page_ctx, 180),
             page_context_chars: page_ctx.chars().count(),
             recent_pages_count: store.recent_pages_count(),
-            column: hit.column,
+            column: active.column,
             is_dual_column: true,
-            line_range: hit.line_range,
-            column_line_count: hit.column_line_count,
+            line_range: active.line_range,
+            column_line_count: active.column_line_count,
+            append_mode: store.is_append_mode(),
+            auto_stitch_cross_column: store.is_auto_stitch(),
             window_title: win_info.title.clone(),
             process_name: win_info.process_name.clone(),
             ocr_engine: state.ocr_engine_name.clone(),
@@ -355,52 +512,87 @@ fn show_demo_selection(app: &AppHandle, state: &Arc<AppState>) {
             possibly_elevated: false,
         };
         store.set_latest_selection(payload.clone());
-        (hit, payload, pinned)
+        (blocks, active.paragraph_bbox, active.column, payload, pinned)
     };
 
-    if let Ok(overlay_payload) = window_manager::show_overlay_for_hit(app, &win_info, &hit) {
+    if let Ok(overlay_opt) = window_manager::show_overlay_for_selection(
+        app,
+        &win_info,
+        &blocks,
+        &[],
+        SelectionMode::Paragraph,
+    ) {
         if let Ok(mut store) = state.store.lock() {
-            store.set_latest_overlay(Some(overlay_payload));
+            store.set_latest_overlay(overlay_opt);
         }
     }
 
-    let para_screen = hit
-        .paragraph_bbox
-        .offset(win_info.window_rect.x1, win_info.window_rect.y1);
+    let para_screen = active_bbox.offset(win_info.window_rect.x1, win_info.window_rect.y1);
     let pop_sz = window_manager::current_popover_physical_size(app, win_info.scale_factor);
     let anchor = window_manager::compute_popover_anchor(
         para_screen,
         win_info.monitor_work_area,
         pop_sz,
         win_info.scale_factor,
-        hit.column,
+        active_col,
     );
 
     state.last_shown_ms.store(now_ms(), Ordering::SeqCst);
     window_manager::show_popover_with_payload(app, &payload, Some(anchor), pinned);
 }
 
-/// Core Phase 1 end-to-end pipeline executed off the UI thread upon each `Alt + Left Click`:
-/// Window capture -> Frame fingerprint cache check -> Local OCR -> Dual-column clustering -> Overlay + Popover.
-async fn process_click_trigger(
-    event: ClickTriggerEvent,
+/// Core end-to-end pipeline executed off the UI thread upon each completed `Alt + Click`
+/// (`Click`) or `Alt + Drag` (`DragSelect`) gesture.
+async fn process_gesture_action(
+    event: HookGestureEvent,
     app: AppHandle,
     state: Arc<AppState>,
     ocr_engine: Arc<dyn OcrEngine>,
 ) {
-    tracing::info!(
-        screen_x = event.screen_x,
-        screen_y = event.screen_y,
-        hwnd = event.target_hwnd,
-        "Alt + Left Click intercepted"
-    );
+    let (target_hwnd, anchor_pt_x, anchor_pt_y) = match event {
+        HookGestureEvent::Click {
+            screen_x,
+            screen_y,
+            target_hwnd,
+            shift_held,
+            ..
+        } => {
+            tracing::info!(
+                screen_x,
+                screen_y,
+                hwnd = target_hwnd,
+                shift_held,
+                "Alt + Left Click intercepted"
+            );
+            (target_hwnd, screen_x, screen_y)
+        }
+        HookGestureEvent::DragSelect {
+            start_x,
+            start_y,
+            end_x,
+            end_y,
+            target_hwnd,
+            ..
+        } => {
+            tracing::info!(
+                start_x,
+                start_y,
+                end_x,
+                end_y,
+                hwnd = target_hwnd,
+                "Alt + Left Drag selection intercepted"
+            );
+            (target_hwnd, end_x, end_y)
+        }
+        HookGestureEvent::DragPreview { .. } => return,
+    };
 
-    // Hide previous overlay so it does not appear inside the newly captured frame.
+    // Hide previous overlay / drag preview so it does not appear inside the captured frame.
     window_manager::hide_overlay(&app);
 
     let capture_start = Instant::now();
     let capture_res = tokio::task::spawn_blocking(move || {
-        capture::capture_target_window(event.target_hwnd, event.screen_x, event.screen_y)
+        capture::capture_target_window(target_hwnd, anchor_pt_x, anchor_pt_y)
     })
     .await;
 
@@ -413,8 +605,8 @@ async fn process_click_trigger(
                 &app,
                 &state,
                 format!("窗口截屏失败：{err}"),
-                event.screen_x,
-                event.screen_y,
+                anchor_pt_x,
+                anchor_pt_y,
             );
             return;
         }
@@ -423,9 +615,6 @@ async fn process_click_trigger(
             return;
         }
     };
-
-    let rx = event.screen_x as f64 - captured.window.window_rect.x1;
-    let ry = event.screen_y as f64 - captured.window.window_rect.y1;
 
     // Fast path: check same-page frame fingerprint cache.
     let cache_hit = state
@@ -455,8 +644,8 @@ async fn process_click_trigger(
                     &app,
                     &state,
                     format!("本地 OCR 识别失败：{err}"),
-                    event.screen_x,
-                    event.screen_y,
+                    anchor_pt_x,
+                    anchor_pt_y,
                 );
                 return;
             }
@@ -501,31 +690,97 @@ async fn process_click_trigger(
         }
     }
 
-    let (hit_opt, payload, pinned) = {
+    let (matched_anchor_opt, overlay_blocks, overlay_focus_rects, selection_mode, payload, pinned) = {
         let Ok(mut store) = state.store.lock() else {
             return;
         };
-        let hit = store.hit_current_page(rx, ry);
+
         let (is_dual_column, page_ctx) = store
             .current_page()
             .map(|p| (p.page_index.is_dual_column, p.page_index.page_context.clone()))
             .unwrap_or((false, String::new()));
+
+        let (matched, no_hit_msg, anchor_box_col): (bool, &'static str, Option<(Rect, ColumnSide)>) =
+            match event {
+                HookGestureEvent::Click {
+                    screen_x,
+                    screen_y,
+                    shift_held,
+                    ..
+                } => {
+                    let rx = screen_x as f64 - captured.window.window_rect.x1;
+                    let ry = screen_y as f64 - captured.window.window_rect.y1;
+                    let append = shift_held || store.is_append_mode();
+                    if store.select_at_point(rx, ry, append).is_some() {
+                        let anchor = store
+                            .active_current_page_block()
+                            .map(|b| (b.paragraph_bbox, b.column));
+                        (true, "", anchor)
+                    } else {
+                        (
+                            false,
+                            "点击位置附近未命中正文段落，请尝试直接按住 Alt 点击文字行上。",
+                            None,
+                        )
+                    }
+                }
+                HookGestureEvent::DragSelect {
+                    start_x,
+                    start_y,
+                    end_x,
+                    end_y,
+                    ..
+                } => {
+                    let sx = start_x as f64 - captured.window.window_rect.x1;
+                    let sy = start_y as f64 - captured.window.window_rect.y1;
+                    let ex = end_x as f64 - captured.window.window_rect.x1;
+                    let ey = end_y as f64 - captured.window.window_rect.y1;
+                    if let Some(span) = store.select_span(sx, sy, ex, ey) {
+                        let col = store
+                            .active_current_page_block()
+                            .map(|b| b.column)
+                            .unwrap_or(ColumnSide::Single);
+                        (true, "", Some((span.focus_bbox, col)))
+                    } else {
+                        (
+                            false,
+                            "划选区域未命中正文文字，请按住 Alt 从正文词句起止位置拖动。",
+                            None,
+                        )
+                    }
+                }
+                HookGestureEvent::DragPreview { .. } => return,
+            };
+
         let id = store.next_seq();
         let pinned = store.is_pinned();
+        let append_mode = store.is_append_mode();
+        let auto_stitch = store.is_auto_stitch();
+        let mode = store.selection_mode();
 
-        let payload = match &hit {
-            Some(h) => SelectionPayload {
+        let payload = if matched {
+            let block_context = store.composed_block_context();
+            let active = store
+                .active_current_page_block()
+                .or_else(|| store.selected_blocks().last());
+            SelectionPayload {
                 id,
                 status: SelectionStatus::Matched,
                 message: None,
-                paragraph_text: h.paragraph_text.clone(),
+                selection_mode: mode,
+                focus_text: store.focus_text().map(str::to_string),
+                block_context: block_context.clone(),
+                paragraph_text: block_context,
+                blocks: store.block_summaries(),
                 page_context_preview: truncate_preview(&page_ctx, 180),
                 page_context_chars: page_ctx.chars().count(),
                 recent_pages_count: store.recent_pages_count(),
-                column: h.column,
+                column: active.map(|b| b.column).unwrap_or(ColumnSide::Single),
                 is_dual_column,
-                line_range: h.line_range,
-                column_line_count: h.column_line_count,
+                line_range: active.map(|b| b.line_range).unwrap_or((0, 0)),
+                column_line_count: active.map(|b| b.column_line_count).unwrap_or(0),
+                append_mode,
+                auto_stitch_cross_column: auto_stitch,
                 window_title: captured.window.title.clone(),
                 process_name: captured.window.process_name.clone(),
                 ocr_engine: ocr_engine.name().to_string(),
@@ -535,14 +790,17 @@ async fn process_click_trigger(
                 ocr_ms,
                 pinned,
                 possibly_elevated: captured.window.possibly_elevated,
-            },
-            None => SelectionPayload {
+            }
+        } else {
+            SelectionPayload {
                 id,
                 status: SelectionStatus::NoTextHit,
-                message: Some(
-                    "点击位置附近未命中正文段落，请尝试直接按住 Alt 点击文字行上。".into(),
-                ),
+                message: Some(no_hit_msg.into()),
+                selection_mode: SelectionMode::Paragraph,
+                focus_text: None,
+                block_context: String::new(),
                 paragraph_text: String::new(),
+                blocks: Vec::new(),
                 page_context_preview: truncate_preview(&page_ctx, 180),
                 page_context_chars: page_ctx.chars().count(),
                 recent_pages_count: store.recent_pages_count(),
@@ -550,6 +808,8 @@ async fn process_click_trigger(
                 is_dual_column,
                 line_range: (0, 0),
                 column_line_count: 0,
+                append_mode,
+                auto_stitch_cross_column: auto_stitch,
                 window_title: captured.window.title.clone(),
                 process_name: captured.window.process_name.clone(),
                 ocr_engine: ocr_engine.name().to_string(),
@@ -559,34 +819,51 @@ async fn process_click_trigger(
                 ocr_ms,
                 pinned,
                 possibly_elevated: captured.window.possibly_elevated,
-            },
+            }
         };
 
+        let blocks = if matched {
+            store.selected_blocks().to_vec()
+        } else {
+            Vec::new()
+        };
+        let focus_rects = if matched {
+            store.focus_rects().to_vec()
+        } else {
+            Vec::new()
+        };
         store.set_latest_selection(payload.clone());
-        (hit, payload, pinned)
+        (anchor_box_col, blocks, focus_rects, mode, payload, pinned)
     };
 
     let pop_size = window_manager::current_popover_physical_size(&app, captured.window.scale_factor);
-    let anchor = if let Some(ref hit) = hit_opt {
-        if let Ok(overlay_payload) = window_manager::show_overlay_for_hit(&app, &captured.window, hit)
-        {
+    let anchor = if let Some((anchor_img_bbox, col)) = matched_anchor_opt {
+        if let Ok(overlay_opt) = window_manager::show_overlay_for_selection(
+            &app,
+            &captured.window,
+            &overlay_blocks,
+            &overlay_focus_rects,
+            selection_mode,
+        ) {
             if let Ok(mut store) = state.store.lock() {
-                store.set_latest_overlay(Some(overlay_payload));
+                store.set_latest_overlay(overlay_opt);
             }
         }
-        let para_screen = hit
-            .paragraph_bbox
-            .offset(captured.window.window_rect.x1, captured.window.window_rect.y1);
+        let target_screen =
+            anchor_img_bbox.offset(captured.window.window_rect.x1, captured.window.window_rect.y1);
         window_manager::compute_popover_anchor(
-            para_screen,
+            target_screen,
             captured.window.monitor_work_area,
             pop_size,
             captured.window.scale_factor,
-            hit.column,
+            col,
         )
     } else {
         window_manager::hide_overlay(&app);
-        let click_box = Rect::from_xywh(event.screen_x as f64, event.screen_y as f64, 12.0, 24.0);
+        if let Ok(mut store) = state.store.lock() {
+            store.set_latest_overlay(None);
+        }
+        let click_box = Rect::from_xywh(anchor_pt_x as f64, anchor_pt_y as f64, 12.0, 24.0);
         window_manager::compute_popover_anchor(
             click_box,
             captured.window.monitor_work_area,
@@ -617,7 +894,11 @@ fn emit_error_card(
             id,
             status: SelectionStatus::Error,
             message: Some(msg),
+            selection_mode: SelectionMode::Paragraph,
+            focus_text: None,
+            block_context: String::new(),
             paragraph_text: String::new(),
+            blocks: Vec::new(),
             page_context_preview: String::new(),
             page_context_chars: 0,
             recent_pages_count: store.recent_pages_count(),
@@ -625,6 +906,8 @@ fn emit_error_card(
             is_dual_column: false,
             line_range: (0, 0),
             column_line_count: 0,
+            append_mode: store.is_append_mode(),
+            auto_stitch_cross_column: store.is_auto_stitch(),
             window_title: String::new(),
             process_name: String::new(),
             ocr_engine: state.ocr_engine_name.clone(),
@@ -649,14 +932,14 @@ fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
     let status_item = MenuItem::with_id(
         app,
         TRAY_ID_STATUS,
-        format!("WeRead 陪读助手 v{APP_VERSION} · 监听中 (Alt + 左键)"),
+        format!("WeRead 陪读助手 v{APP_VERSION} · 监听中 (Alt+点 / Alt+拖 / Alt+Shift+点)"),
         false,
         None::<&str>,
     )?;
     let toggle_item = MenuItem::with_id(
         app,
         TRAY_ID_TOGGLE,
-        "暂停 Alt+左键取段",
+        "暂停 Alt 全局取段/划词",
         true,
         None::<&str>,
     )?;
@@ -664,6 +947,20 @@ fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
         app,
         TRAY_ID_FILTER,
         "拦截范围：全部桌面窗口（点击切换白名单）",
+        true,
+        None::<&str>,
+    )?;
+    let append_item = MenuItem::with_id(
+        app,
+        TRAY_ID_APPEND,
+        "叠加模式：已关闭（点击开启单手叠加）",
+        true,
+        None::<&str>,
+    )?;
+    let stitch_item = MenuItem::with_id(
+        app,
+        TRAY_ID_STITCH,
+        "跨栏断句续接：已开启（点击关闭）",
         true,
         None::<&str>,
     )?;
@@ -693,6 +990,8 @@ fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
             &sep1,
             &toggle_item,
             &filter_item,
+            &append_item,
+            &stitch_item,
             &demo_item,
             &hide_item,
             &sep2,
@@ -709,6 +1008,12 @@ fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
     if let Ok(mut g) = state.tray_filter_item.lock() {
         *g = Some(filter_item);
     }
+    if let Ok(mut g) = state.tray_append_item.lock() {
+        *g = Some(append_item);
+    }
+    if let Ok(mut g) = state.tray_stitch_item.lock() {
+        *g = Some(stitch_item);
+    }
 
     let state_menu = Arc::clone(state);
     let state_click = Arc::clone(state);
@@ -718,7 +1023,7 @@ fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
     TrayIconBuilder::new()
         .icon(icon)
         .tooltip(format!(
-            "WeRead AI Companion v{APP_VERSION} · 按住 Alt + 左键点击段落"
+            "WeRead AI Companion v{APP_VERSION} · Alt+点取段 · Alt+拖划词 · Alt+Shift+点叠加"
         ))
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -736,6 +1041,32 @@ fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
                 };
                 state_menu.hook_shared.set_filter_mode(next);
                 refresh_tray_labels(&state_menu);
+            }
+            TRAY_ID_APPEND => {
+                let updated = state_menu.store.lock().ok().and_then(|mut s| {
+                    let next = !s.is_append_mode();
+                    s.set_append_mode(next);
+                    s.latest_selection()
+                });
+                refresh_tray_labels(&state_menu);
+                if let Some(payload) = updated {
+                    if let Some(popover) = app.get_webview_window("popover") {
+                        let _ = popover.emit(window_manager::EVENT_SELECTION_UPDATED, &payload);
+                    }
+                }
+            }
+            TRAY_ID_STITCH => {
+                let updated = state_menu.store.lock().ok().and_then(|mut s| {
+                    let next = !s.is_auto_stitch();
+                    s.set_auto_stitch(next);
+                    s.latest_selection()
+                });
+                refresh_tray_labels(&state_menu);
+                if let Some(payload) = updated {
+                    if let Some(popover) = app.get_webview_window("popover") {
+                        let _ = popover.emit(window_manager::EVENT_SELECTION_UPDATED, &payload);
+                    }
+                }
             }
             TRAY_ID_DEMO => {
                 show_demo_selection(app, &state_menu);
@@ -807,11 +1138,11 @@ pub fn run() {
     };
 
     let hook_shared = Arc::new(HookSharedState::new(true, HookFilterConfig::default()));
-    let (click_tx, mut click_rx) = mpsc::unbounded_channel::<ClickTriggerEvent>();
+    let (gesture_tx, mut gesture_rx) = mpsc::unbounded_channel::<HookGestureEvent>();
 
-    let hook_handle = match input_hook::start_mouse_hook(Arc::clone(&hook_shared), click_tx) {
+    let hook_handle = match input_hook::start_mouse_hook(Arc::clone(&hook_shared), gesture_tx) {
         Ok(handle) => {
-            tracing::info!("Global WH_MOUSE_LL Alt+LeftClick hook installed");
+            tracing::info!("Global WH_MOUSE_LL Alt+Click/Drag hook installed");
             Some(handle)
         }
         Err(err) => {
@@ -829,6 +1160,8 @@ pub fn run() {
         tray_toggle_item: Mutex::new(None),
         tray_filter_item: Mutex::new(None),
         tray_status_item: Mutex::new(None),
+        tray_append_item: Mutex::new(None),
+        tray_stitch_item: Mutex::new(None),
     });
 
     let state_for_setup = Arc::clone(&app_state);
@@ -842,28 +1175,53 @@ pub fn run() {
             window_manager::configure_overlay_window(&handle);
             setup_tray(&handle, &state_for_setup)?;
 
-            // Spawn background worker that consumes hook click events without blocking WH_MOUSE_LL.
+            // Spawn background worker that consumes hook gesture events without blocking WH_MOUSE_LL.
             let worker_app = handle.clone();
             let worker_state = Arc::clone(&state_for_setup);
             let worker_ocr = Arc::clone(&ocr_for_worker);
             tauri::async_runtime::spawn(async move {
-                let mut last_ts = 0u64;
-                while let Some(mut ev) = click_rx.recv().await {
-                    // Drain any queued bursts and keep the latest click.
-                    while let Ok(newer) = click_rx.try_recv() {
+                let mut last_action_ts = 0u64;
+                while let Some(mut ev) = gesture_rx.recv().await {
+                    // Drain any queued bursts, keeping the newest event (coalescing DragPreview).
+                    while let Ok(newer) = gesture_rx.try_recv() {
                         ev = newer;
                     }
-                    if ev.timestamp_ms.saturating_sub(last_ts) < 120 {
-                        continue;
+                    match ev {
+                        HookGestureEvent::DragPreview {
+                            start_x,
+                            start_y,
+                            current_x,
+                            current_y,
+                            ..
+                        } => {
+                            let scale = capture::monitor_scale_for_point(current_x, current_y);
+                            let overlay = window_manager::show_drag_preview_overlay(
+                                &worker_app,
+                                start_x,
+                                start_y,
+                                current_x,
+                                current_y,
+                                scale,
+                            );
+                            if let Ok(mut store) = worker_state.store.lock() {
+                                store.set_latest_overlay(Some(overlay));
+                            }
+                        }
+                        HookGestureEvent::Click { timestamp_ms, .. }
+                        | HookGestureEvent::DragSelect { timestamp_ms, .. } => {
+                            if timestamp_ms.saturating_sub(last_action_ts) < 120 {
+                                continue;
+                            }
+                            last_action_ts = timestamp_ms;
+                            process_gesture_action(
+                                ev,
+                                worker_app.clone(),
+                                Arc::clone(&worker_state),
+                                Arc::clone(&worker_ocr),
+                            )
+                            .await;
+                        }
                     }
-                    last_ts = ev.timestamp_ms;
-                    process_click_trigger(
-                        ev,
-                        worker_app.clone(),
-                        Arc::clone(&worker_state),
-                        Arc::clone(&worker_ocr),
-                    )
-                    .await;
                 }
             });
 
@@ -873,8 +1231,8 @@ pub fn run() {
             if window.label() == "popover" {
                 match event {
                     WindowEvent::Focused(false) => {
-                        let elapsed =
-                            now_ms().saturating_sub(state_for_events.last_shown_ms.load(Ordering::SeqCst));
+                        let elapsed = now_ms()
+                            .saturating_sub(state_for_events.last_shown_ms.load(Ordering::SeqCst));
                         let pinned = state_for_events
                             .store
                             .lock()
@@ -899,6 +1257,11 @@ pub fn run() {
             get_latest_overlay,
             get_companion_status,
             set_popover_pinned,
+            set_append_mode,
+            set_auto_stitch,
+            remove_selected_block,
+            clear_stacked_blocks,
+            set_focus_span,
             hide_companion_windows,
             toggle_hook_enabled,
             set_window_filter_mode,

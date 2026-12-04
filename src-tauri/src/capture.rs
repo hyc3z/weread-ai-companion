@@ -169,6 +169,33 @@ pub fn read_process_name_by_pid(pid: u32) -> String {
     }
 }
 
+/// Lightweight query for the monitor's effective DPI scale factor at physical point `(x, y)`.
+/// Used by drag-preview overlays without performing a full window capture.
+pub fn monitor_scale_for_point(x: i32, y: i32) -> f64 {
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y);
+        return 1.0;
+    }
+
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+        use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok() && dpi_x >= 48
+        {
+            dpi_x as f64 / 96.0
+        } else {
+            1.0
+        }
+    }
+}
+
 /// Inspect physical window geometry, DPI scale factor, monitor WorkArea, and elevation status.
 pub fn inspect_target_window(
     target_hwnd: isize,

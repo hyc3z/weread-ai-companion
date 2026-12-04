@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::ocr::{join_ocr_tokens, OcrLine, Rect};
+use crate::ocr::{join_ocr_tokens, synthesize_char_words, OcrLine, OcrWord, Rect};
 
 /// Column classification for a clustered page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +126,43 @@ pub struct ParagraphHit {
     pub hit_line_index: usize,
 }
 
+/// Result of resolving a reading-flow drag selection (`Alt + Drag`) to a word/sentence span
+/// together with its automatically extracted surrounding paragraph block(s).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpanHit {
+    pub focus_text: String,
+    /// Per-line merged highlight rectangles for the selected words (image-relative physical pixels).
+    pub focus_rects: Vec<Rect>,
+    /// Merged outer bounding box of `focus_rects`.
+    pub focus_bbox: Rect,
+    /// Surrounding full natural paragraph block(s) serving as `block_context`:
+    /// `(paragraph_hit, is_auto_stitched)`.
+    pub blocks: Vec<(ParagraphHit, bool)>,
+}
+
+/// Join multiple stacked or stitched paragraph blocks into a single coherent text string:
+/// - If the accumulated text does NOT end with sentence-terminating punctuation, seamlessly stitch
+///   via `join_ocr_tokens` (handles cross-column and cross-page mid-sentence continuations).
+/// - Otherwise separate independent paragraphs with `\n\n`.
+pub fn compose_blocks_text<S: AsRef<str>>(blocks: &[S]) -> String {
+    let mut out = String::new();
+    for raw in blocks {
+        let trimmed = raw.as_ref().trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if out.is_empty() {
+            out.push_str(trimmed);
+        } else if !ends_with_sentence_terminal(&out) {
+            out = join_ocr_tokens(&[out.as_str(), trimmed]);
+        } else {
+            out.push_str("\n\n");
+            out.push_str(trimmed);
+        }
+    }
+    out
+}
+
 impl PageIndex {
     /// Build a clustered page index from raw OCR lines.
     pub fn build(
@@ -143,12 +180,22 @@ impl PageIndex {
         let left_stats = compute_column_stats(&left_lines);
         let right_stats = compute_column_stats(&right_lines);
 
+        let cross_col_stitch = layout.is_dual_column
+            && check_cross_column_continuation(
+                &left_lines,
+                left_stats.as_ref(),
+                &right_lines,
+                right_stats.as_ref(),
+                config,
+            );
+
         let page_context = build_page_context(
             &left_lines,
             left_stats.as_ref(),
             &right_lines,
             right_stats.as_ref(),
             config,
+            cross_col_stitch,
         );
 
         Self {
@@ -162,6 +209,20 @@ impl PageIndex {
             right_stats,
             page_context,
         }
+    }
+
+    /// True when this dual-column page's left-column last line continues mid-sentence into
+    /// the right-column first line (no terminal punctuation on left last line, no first-line
+    /// indent on right first line, and consistent body font size).
+    pub fn can_stitch_cross_column(&self, config: &ClusterConfig) -> bool {
+        self.is_dual_column
+            && check_cross_column_continuation(
+                &self.left_lines,
+                self.left_stats.as_ref(),
+                &self.right_lines,
+                self.right_stats.as_ref(),
+                config,
+            )
     }
 
     /// Resolve a window/image-relative click point `(rx, ry)` to a complete natural paragraph.
@@ -193,6 +254,414 @@ impl PageIndex {
         let hit_idx = find_hit_line(lines, stats, rx, ry, config)?;
         let (start, end) = expand_paragraph_range(lines, stats, hit_idx, config);
         self.build_hit_for_range(column, start, end, hit_idx)
+    }
+
+    /// Resolve a click point `(rx, ry)` to one or two paragraph blocks, automatically stitching
+    /// a broken cross-column sentence symmetrically when `auto_stitch` is enabled.
+    /// Returned entries are in reading order as `(ParagraphHit, is_auto_stitched)`.
+    pub fn hit_paragraph_blocks(
+        &self,
+        rx: f64,
+        ry: f64,
+        config: &ClusterConfig,
+        auto_stitch: bool,
+    ) -> Option<Vec<(ParagraphHit, bool)>> {
+        let primary = self.hit_paragraph(rx, ry, config)?;
+        if !auto_stitch || !self.can_stitch_cross_column(config) {
+            return Some(vec![(primary, false)]);
+        }
+
+        // Case 1: Clicked left column's last paragraph -> append right column's first paragraph.
+        if primary.column == ColumnSide::Left
+            && primary.line_range.1 + 1 == self.left_lines.len()
+        {
+            if let Some(right_stats) = self.right_stats.as_ref() {
+                let (r_start, r_end) =
+                    expand_paragraph_range(&self.right_lines, right_stats, 0, config);
+                if let Some(right_hit) =
+                    self.build_hit_for_range(ColumnSide::Right, r_start, r_end, 0)
+                {
+                    return Some(vec![(primary, false), (right_hit, true)]);
+                }
+            }
+        }
+
+        // Case 2 (Symmetric): Clicked right column's first paragraph -> prepend left column's last paragraph.
+        if primary.column == ColumnSide::Right && primary.line_range.0 == 0 {
+            if let Some(left_stats) = self.left_stats.as_ref() {
+                let last_idx = self.left_lines.len().saturating_sub(1);
+                let (l_start, l_end) =
+                    expand_paragraph_range(&self.left_lines, left_stats, last_idx, config);
+                if let Some(left_hit) =
+                    self.build_hit_for_range(ColumnSide::Left, l_start, l_end, last_idx)
+                {
+                    return Some(vec![(left_hit, true), (primary, false)]);
+                }
+            }
+        }
+
+        Some(vec![(primary, false)])
+    }
+
+    /// Resolve a reading-flow drag selection between `(start_x, start_y)` and `(end_x, end_y)`
+    /// into the exact selected word/sentence span plus the complete surrounding paragraph block(s).
+    pub fn hit_span(
+        &self,
+        start_x: f64,
+        start_y: f64,
+        end_x: f64,
+        end_y: f64,
+        config: &ClusterConfig,
+        auto_stitch: bool,
+    ) -> Option<SpanHit> {
+        // Flatten page lines into reading order: (ColumnSide, col_line_idx, &OcrLine).
+        let mut reading_lines: Vec<(ColumnSide, usize, &OcrLine)> =
+            Vec::with_capacity(self.left_lines.len() + self.right_lines.len());
+        let left_col = if self.is_dual_column {
+            ColumnSide::Left
+        } else {
+            ColumnSide::Single
+        };
+        for (i, l) in self.left_lines.iter().enumerate() {
+            reading_lines.push((left_col, i, l));
+        }
+        let left_len = self.left_lines.len();
+        if self.is_dual_column {
+            for (i, l) in self.right_lines.iter().enumerate() {
+                reading_lines.push((ColumnSide::Right, i, l));
+            }
+        }
+        if reading_lines.is_empty() {
+            return None;
+        }
+
+        let resolve_endpoint = |px: f64, py: f64, forgiving: bool| -> Option<usize> {
+            let (col_offset, lines, stats) = if self.is_dual_column {
+                let split_x = self.split_x.unwrap_or(self.image_width as f64 * 0.5);
+                if px < split_x {
+                    (0usize, &self.left_lines, self.left_stats.as_ref()?)
+                } else {
+                    (left_len, &self.right_lines, self.right_stats.as_ref()?)
+                }
+            } else {
+                (0usize, &self.left_lines, self.left_stats.as_ref()?)
+            };
+            let idx = find_hit_line(lines, stats, px, py, config).or_else(|| {
+                if forgiving {
+                    find_nearest_line_for_drag(lines, stats, py)
+                } else {
+                    None
+                }
+            })?;
+            Some(col_offset + idx)
+        };
+
+        let mut idx_a = resolve_endpoint(start_x, start_y, false);
+        let mut idx_b = resolve_endpoint(end_x, end_y, false);
+
+        // If one endpoint landed slightly outside text bounds while the other hit (or drag box
+        // intersects text), use forgiving vertical snap so dragging slightly past line edges works.
+        if idx_a.is_none() || idx_b.is_none() {
+            let drag_rect = Rect::new(
+                start_x.min(end_x),
+                start_y.min(end_y),
+                start_x.max(end_x),
+                start_y.max(end_y),
+            );
+            let touches_any_line = idx_a.is_some()
+                || idx_b.is_some()
+                || reading_lines.iter().any(|(_, _, l)| {
+                    drag_rect.x2 >= l.bbox.x1
+                        && drag_rect.x1 <= l.bbox.x2
+                        && drag_rect.y2 >= l.bbox.y1
+                        && drag_rect.y1 <= l.bbox.y2
+                });
+            if !touches_any_line {
+                return None;
+            }
+            if idx_a.is_none() {
+                idx_a = resolve_endpoint(start_x, start_y, true);
+            }
+            if idx_b.is_none() {
+                idx_b = resolve_endpoint(end_x, end_y, true);
+            }
+        }
+
+        let (idx_a, idx_b) = (idx_a?, idx_b?);
+
+        let (from_idx, from_x, to_idx, to_x) = if idx_a < idx_b {
+            (idx_a, start_x, idx_b, end_x)
+        } else if idx_a > idx_b {
+            (idx_b, end_x, idx_a, start_x)
+        } else {
+            (idx_a, start_x.min(end_x), idx_b, start_x.max(end_x))
+        };
+
+        let can_stitch = self.can_stitch_cross_column(config);
+        let mut selected_segments: Vec<(ColumnSide, usize, String, Rect)> = Vec::new();
+
+        for r_idx in from_idx..=to_idx {
+            let (col, col_line_idx, line) = reading_lines[r_idx];
+            let words = line.effective_words();
+            if words.is_empty() {
+                continue;
+            }
+
+            let picked: Vec<&OcrWord> = if from_idx == to_idx {
+                select_words_in_x_range(&words, from_x, to_x)
+            } else if r_idx == from_idx {
+                select_words_from_x(&words, from_x)
+            } else if r_idx == to_idx {
+                select_words_to_x(&words, to_x)
+            } else {
+                words.iter().collect()
+            };
+
+            if picked.is_empty() {
+                continue;
+            }
+
+            let word_texts: Vec<&str> = picked.iter().map(|w| w.text.as_str()).collect();
+            let seg_text = join_ocr_tokens(&word_texts);
+            if seg_text.trim().is_empty() {
+                continue;
+            }
+            let seg_rect = picked
+                .iter()
+                .skip(1)
+                .fold(picked[0].bbox, |acc, w| acc.union(&w.bbox));
+            selected_segments.push((col, col_line_idx, seg_text, seg_rect));
+        }
+
+        if selected_segments.is_empty() {
+            return None;
+        }
+
+        // Compose `focus_text`, inserting `\n\n` only when crossing a genuine paragraph boundary
+        // (and joining seamlessly within a paragraph or across a cross-column continuation).
+        let mut focus_text = String::new();
+        let mut focus_rects: Vec<Rect> = Vec::with_capacity(selected_segments.len());
+        let mut prev_meta: Option<(ColumnSide, usize)> = None;
+
+        for (col, col_line_idx, seg_text, seg_rect) in &selected_segments {
+            if focus_text.is_empty() {
+                focus_text.push_str(seg_text);
+            } else {
+                let is_para_break = match prev_meta {
+                    Some((prev_col, prev_idx)) if prev_col == *col => {
+                        let (lines, stats_opt) = match col {
+                            ColumnSide::Single | ColumnSide::Left => {
+                                (&self.left_lines, self.left_stats.as_ref())
+                            }
+                            ColumnSide::Right => (&self.right_lines, self.right_stats.as_ref()),
+                        };
+                        if let Some(stats) = stats_opt {
+                            (prev_idx..*col_line_idx).any(|k| {
+                                k + 1 < lines.len()
+                                    && detect_paragraph_boundary(
+                                        &lines[k],
+                                        &lines[k + 1],
+                                        stats,
+                                        config,
+                                    )
+                                    .is_some()
+                            })
+                        } else {
+                            false
+                        }
+                    }
+                    Some((ColumnSide::Left, prev_idx)) if *col == ColumnSide::Right => {
+                        let left_has_break = self.left_stats.as_ref().map_or(false, |stats| {
+                            (prev_idx..self.left_lines.len().saturating_sub(1)).any(|k| {
+                                detect_paragraph_boundary(
+                                    &self.left_lines[k],
+                                    &self.left_lines[k + 1],
+                                    stats,
+                                    config,
+                                )
+                                .is_some()
+                            })
+                        });
+                        let right_has_break = self.right_stats.as_ref().map_or(false, |stats| {
+                            (0..*col_line_idx).any(|k| {
+                                k + 1 < self.right_lines.len()
+                                    && detect_paragraph_boundary(
+                                        &self.right_lines[k],
+                                        &self.right_lines[k + 1],
+                                        stats,
+                                        config,
+                                    )
+                                    .is_some()
+                            })
+                        });
+                        left_has_break
+                            || right_has_break
+                            || (!can_stitch && ends_with_sentence_terminal(&focus_text))
+                    }
+                    _ => ends_with_sentence_terminal(&focus_text),
+                };
+
+                if is_para_break {
+                    focus_text.push_str("\n\n");
+                    focus_text.push_str(seg_text);
+                } else {
+                    focus_text = join_ocr_tokens(&[focus_text.as_str(), seg_text.as_str()]);
+                }
+            }
+            focus_rects.push(*seg_rect);
+            prev_meta = Some((*col, *col_line_idx));
+        }
+
+        let focus_bbox = focus_rects
+            .iter()
+            .skip(1)
+            .fold(focus_rects[0], |acc, r| acc.union(r));
+
+        // Collect all unique full natural paragraphs touched by the selected lines.
+        let mut block_specs: Vec<(ColumnSide, usize, usize, usize, bool)> = Vec::new();
+        for (col, col_line_idx, _, _) in &selected_segments {
+            let (lines, stats_opt) = match col {
+                ColumnSide::Single | ColumnSide::Left => {
+                    (&self.left_lines, self.left_stats.as_ref())
+                }
+                ColumnSide::Right => (&self.right_lines, self.right_stats.as_ref()),
+            };
+            let Some(stats) = stats_opt else {
+                continue;
+            };
+            let (p_start, p_end) = expand_paragraph_range(lines, stats, *col_line_idx, config);
+            if !block_specs
+                .iter()
+                .any(|&(c, s, e, _, _)| c == *col && s == p_start && e == p_end)
+            {
+                block_specs.push((*col, p_start, p_end, *col_line_idx, false));
+            }
+        }
+
+        // If cross-column auto-stitch is enabled and the span touches one side of a broken
+        // cross-column sentence, include the paired side as complete `block_context`.
+        if auto_stitch && can_stitch {
+            let has_left_last = block_specs
+                .iter()
+                .any(|&(c, _, e, _, _)| c == ColumnSide::Left && e + 1 == self.left_lines.len());
+            let has_right_first = block_specs
+                .iter()
+                .any(|&(c, s, _, _, _)| c == ColumnSide::Right && s == 0);
+
+            if has_left_last && !has_right_first {
+                if let Some(right_stats) = self.right_stats.as_ref() {
+                    let (r_start, r_end) =
+                        expand_paragraph_range(&self.right_lines, right_stats, 0, config);
+                    block_specs.push((ColumnSide::Right, r_start, r_end, 0, true));
+                }
+            } else if has_right_first && !has_left_last {
+                if let Some(left_stats) = self.left_stats.as_ref() {
+                    let last_idx = self.left_lines.len().saturating_sub(1);
+                    let (l_start, l_end) =
+                        expand_paragraph_range(&self.left_lines, left_stats, last_idx, config);
+                    block_specs.insert(0, (ColumnSide::Left, l_start, l_end, last_idx, true));
+                }
+            }
+        }
+
+        let mut blocks: Vec<(ParagraphHit, bool)> = Vec::with_capacity(block_specs.len());
+        for (col, p_start, p_end, hit_line_idx, is_stitched) in block_specs {
+            if let Some(hit) = self.build_hit_for_range(col, p_start, p_end, hit_line_idx) {
+                blocks.push((hit, is_stitched));
+            }
+        }
+        if blocks.is_empty() {
+            return None;
+        }
+
+        Some(SpanHit {
+            focus_text,
+            focus_rects,
+            focus_bbox,
+            blocks,
+        })
+    }
+
+    /// Best-effort lookup of word highlight rectangles on this page matching `needle`
+    /// inside the given `(column, line_range)` block slices. Used when a user highlights
+    /// a sub-span inside the Popover card to mirror dual-layer highlighting on the Overlay.
+    pub fn find_focus_rects_in_blocks(
+        &self,
+        block_ranges: &[(ColumnSide, (usize, usize))],
+        needle: &str,
+    ) -> Vec<Rect> {
+        let needle_clean: String = needle.chars().filter(|c| !c.is_whitespace()).collect();
+        if needle_clean.is_empty() {
+            return Vec::new();
+        }
+
+        // Flatten words across current-page blocks with a parallel whitespace-free char map.
+        struct WordEntry {
+            line_key: (u8, usize),
+            bbox: Rect,
+            char_start: usize,
+            char_end: usize,
+        }
+
+        let mut flat = String::new();
+        let mut entries: Vec<WordEntry> = Vec::new();
+        let mut char_cursor = 0usize;
+
+        for &(col, (start, end)) in block_ranges {
+            let lines = match col {
+                ColumnSide::Single | ColumnSide::Left => &self.left_lines,
+                ColumnSide::Right => &self.right_lines,
+            };
+            let col_tag: u8 = match col {
+                ColumnSide::Single => 0,
+                ColumnSide::Left => 1,
+                ColumnSide::Right => 2,
+            };
+            if lines.is_empty() || start > end || end >= lines.len() {
+                continue;
+            }
+            for (offset, line) in lines[start..=end].iter().enumerate() {
+                let line_idx = start + offset;
+                for word in line.effective_words() {
+                    let w_clean: String =
+                        word.text.chars().filter(|c| !c.is_whitespace()).collect();
+                    let len = w_clean.chars().count();
+                    if len == 0 {
+                        continue;
+                    }
+                    flat.push_str(&w_clean);
+                    entries.push(WordEntry {
+                        line_key: (col_tag, line_idx),
+                        bbox: word.bbox,
+                        char_start: char_cursor,
+                        char_end: char_cursor + len,
+                    });
+                    char_cursor += len;
+                }
+            }
+        }
+
+        let Some(byte_pos) = flat.find(&needle_clean) else {
+            return Vec::new();
+        };
+        let match_start = flat[..byte_pos].chars().count();
+        let match_end = match_start + needle_clean.chars().count();
+
+        let mut per_line: Vec<((u8, usize), Rect)> = Vec::new();
+        for entry in entries {
+            if entry.char_end <= match_start || entry.char_start >= match_end {
+                continue;
+            }
+            if let Some(last) = per_line.last_mut() {
+                if last.0 == entry.line_key {
+                    last.1 = last.1.union(&entry.bbox);
+                    continue;
+                }
+            }
+            per_line.push((entry.line_key, entry.bbox));
+        }
+
+        per_line.into_iter().map(|(_, r)| r).collect()
     }
 
     /// Build a `ParagraphHit` from an explicit inclusive line range (used for `↑ 扩一行 / ↓ 扩一行`).
@@ -231,6 +700,116 @@ impl PageIndex {
             hit_line_index: hit_line_index.clamp(start, end),
         })
     }
+}
+
+fn check_cross_column_continuation(
+    left_lines: &[OcrLine],
+    left_stats: Option<&ColumnStats>,
+    right_lines: &[OcrLine],
+    right_stats: Option<&ColumnStats>,
+    config: &ClusterConfig,
+) -> bool {
+    let (Some(left_last), Some(right_first)) = (left_lines.last(), right_lines.first()) else {
+        return false;
+    };
+    let (Some(l_stats), Some(r_stats)) = (left_stats, right_stats) else {
+        return false;
+    };
+
+    // Left column's last line must NOT terminate with sentence-ending punctuation.
+    if ends_with_sentence_terminal(&left_last.text) {
+        return false;
+    }
+
+    // Right column's first line must have NO first-line indentation.
+    if (right_first.bbox.x1 - r_stats.col_left) >= config.first_line_indent_mult * r_stats.char_width
+    {
+        return false;
+    }
+
+    // Font sizes must be consistent with body text and with each other (not headings/captions).
+    if (right_first.bbox.height() - r_stats.median_height).abs()
+        > config.font_size_jump_mult * r_stats.median_height
+    {
+        return false;
+    }
+    if (left_last.bbox.height() - l_stats.median_height).abs()
+        > config.font_size_jump_mult * l_stats.median_height
+    {
+        return false;
+    }
+    let ref_h = l_stats.median_height.min(r_stats.median_height).max(1.0);
+    if (left_last.bbox.height() - right_first.bbox.height()).abs()
+        > config.font_size_jump_mult * ref_h
+    {
+        return false;
+    }
+
+    true
+}
+
+fn find_nearest_line_for_drag(lines: &[OcrLine], stats: &ColumnStats, py: f64) -> Option<usize> {
+    if lines.is_empty() {
+        return None;
+    }
+    let max_vdist = 2.5 * stats.median_height;
+    let mut nearest: Option<(usize, f64)> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let vdist = if py < line.bbox.y1 {
+            line.bbox.y1 - py
+        } else if py > line.bbox.y2 {
+            py - line.bbox.y2
+        } else {
+            0.0
+        };
+        if vdist <= max_vdist && nearest.map_or(true, |(_, best)| vdist < best) {
+            nearest = Some((i, vdist));
+        }
+    }
+    nearest.map(|(idx, _)| idx)
+}
+
+fn select_words_in_x_range(words: &[OcrWord], from_x: f64, to_x: f64) -> Vec<&OcrWord> {
+    let mut picked: Vec<&OcrWord> = words
+        .iter()
+        .filter(|w| {
+            let cx = w.bbox.center_x();
+            let ww = w.bbox.width().max(1e-6);
+            let overlap = (w.bbox.x2.min(to_x) - w.bbox.x1.max(from_x)).max(0.0);
+            (cx >= from_x && cx <= to_x) || (overlap / ww >= 0.35)
+        })
+        .collect();
+
+    if picked.is_empty() {
+        // Fallback when a narrow drag falls strictly inside a single wide word.
+        picked = words
+            .iter()
+            .filter(|w| w.bbox.x2 > from_x && w.bbox.x1 < to_x)
+            .collect();
+    }
+    picked
+}
+
+fn select_words_from_x(words: &[OcrWord], from_x: f64) -> Vec<&OcrWord> {
+    words
+        .iter()
+        .filter(|w| {
+            let ww = w.bbox.width().max(1e-6);
+            let overlap = (w.bbox.x2 - from_x).max(0.0);
+            w.bbox.center_x() >= from_x || (overlap / ww >= 0.35)
+        })
+        .collect()
+}
+
+fn select_words_to_x(words: &[OcrWord], to_x: f64) -> Vec<&OcrWord> {
+    words
+        .iter()
+        .filter(|w| {
+            let ww = w.bbox.width().max(1e-6);
+            let overlap = (to_x - w.bbox.x1).max(0.0);
+            w.bbox.center_x() <= to_x || (overlap / ww >= 0.35)
+        })
+        .collect()
 }
 
 /// Filter empty, invalid, low-confidence, window chrome, or floating-action-button OCR noise.
@@ -871,7 +1450,27 @@ pub fn merge_same_line_fragments(lines: &[OcrLine], config: &ClusterConfig) -> V
                 .skip(1)
                 .fold(group[0].bbox, |acc, item| acc.union(&item.bbox));
             let score = group.iter().map(|g| g.score).sum::<f32>() / group.len() as f32;
-            OcrLine { text, bbox, score }
+
+            // Merge word-level boxes sorted by `x1` when any fragment carries word boxes.
+            let any_words = group.iter().any(|g| !g.words.is_empty());
+            let mut words = Vec::new();
+            if any_words {
+                for g in &group {
+                    if !g.words.is_empty() {
+                        words.extend(g.words.iter().cloned());
+                    } else {
+                        words.extend(synthesize_char_words(&g.text, g.bbox));
+                    }
+                }
+                words.sort_by(|a, b| a.bbox.x1.total_cmp(&b.bbox.x1));
+            }
+
+            OcrLine {
+                text,
+                bbox,
+                score,
+                words,
+            }
         })
         .collect();
 
@@ -1100,15 +1699,24 @@ fn build_page_context(
     right_lines: &[OcrLine],
     right_stats: Option<&ColumnStats>,
     config: &ClusterConfig,
+    stitch_cross_column: bool,
 ) -> String {
-    let mut paragraphs = Vec::new();
-    if let Some(stats) = left_stats {
-        paragraphs.extend(column_to_paragraphs(left_lines, stats, config));
+    let mut left_paragraphs = left_stats
+        .map(|stats| column_to_paragraphs(left_lines, stats, config))
+        .unwrap_or_default();
+    let mut right_paragraphs = right_stats
+        .map(|stats| column_to_paragraphs(right_lines, stats, config))
+        .unwrap_or_default();
+
+    if stitch_cross_column && !left_paragraphs.is_empty() && !right_paragraphs.is_empty() {
+        let right_first = right_paragraphs.remove(0);
+        if let Some(left_last) = left_paragraphs.last_mut() {
+            *left_last = join_ocr_tokens(&[left_last.as_str(), right_first.as_str()]);
+        }
     }
-    if let Some(stats) = right_stats {
-        paragraphs.extend(column_to_paragraphs(right_lines, stats, config));
-    }
-    paragraphs.join("\n\n")
+
+    left_paragraphs.extend(right_paragraphs);
+    left_paragraphs.join("\n\n")
 }
 
 fn column_to_paragraphs(
@@ -1160,6 +1768,7 @@ mod tests {
             text: text.to_string(),
             bbox: Rect::new(x1, y1, x2, y2),
             score: 0.95,
+            words: Vec::new(),
         }
     }
 
@@ -1604,5 +2213,219 @@ mod tests {
         for nav in ["目录", "笔记", "设置"] {
             assert!(rail_page.left_lines.iter().all(|l| l.text != nav));
         }
+    }
+
+    #[test]
+    fn cross_column_auto_stitch_works_symmetrically_and_respects_boundaries() {
+        let cfg = ClusterConfig::default();
+
+        // Reproduce WeRead dual-column broken sentence across left bottom -> right top:
+        // Left p2 ends mid-word ("……过分夸大了在小样本中成功复") without terminal punctuation;
+        // Right p1 starts flush-left (no indent, same height 24px) with "制实验原始结果的可能性。".
+        let lines = vec![
+            line("左栏第一段开篇正文内容完整结束。", 128.0, 100.0, 440.0, 124.0),
+            line("左栏第二段开始讨论小样本偏差问题", 128.0, 160.0, 540.0, 184.0),
+            line("研究过分夸大了在小样本中成功复", 80.0, 194.0, 540.0, 218.0),
+            line("制实验原始结果的可能性。后续分析", 660.0, 100.0, 1120.0, 124.0),
+            line("进一步验证了该结论的稳健性。", 660.0, 134.0, 960.0, 158.0),
+            line("右栏第二段重新首行缩进展开讨论", 708.0, 170.0, 1120.0, 194.0),
+            line("新的议题并在此处结束。", 660.0, 204.0, 920.0, 228.0),
+        ];
+
+        let page = PageIndex::build(&lines, 1200, 700, &cfg);
+        assert!(page.is_dual_column);
+        assert!(page.can_stitch_cross_column(&cfg));
+
+        // 1. Clicking left column's last paragraph auto-appends right column's first paragraph
+        let left_click = page
+            .hit_paragraph_blocks(250.0, 206.0, &cfg, true)
+            .expect("hit left last");
+        assert_eq!(left_click.len(), 2);
+        assert_eq!(left_click[0].0.column, ColumnSide::Left);
+        assert!(!left_click[0].1);
+        assert_eq!(left_click[1].0.column, ColumnSide::Right);
+        assert!(left_click[1].1);
+        let merged_left = compose_blocks_text(&[
+            left_click[0].0.paragraph_text.as_str(),
+            left_click[1].0.paragraph_text.as_str(),
+        ]);
+        assert!(
+            merged_left.contains("过分夸大了在小样本中成功复制实验原始结果的可能性。"),
+            "unexpected stitched text: {merged_left}"
+        );
+        assert!(!merged_left.contains("\n\n"));
+
+        // 2. Symmetric: clicking right column's first paragraph auto-prepends left column's last paragraph
+        let right_click = page
+            .hit_paragraph_blocks(800.0, 112.0, &cfg, true)
+            .expect("hit right first");
+        assert_eq!(right_click.len(), 2);
+        assert_eq!(right_click[0].0.column, ColumnSide::Left);
+        assert!(right_click[0].1);
+        assert_eq!(right_click[1].0.column, ColumnSide::Right);
+        assert!(!right_click[1].1);
+        let merged_right = compose_blocks_text(&[
+            right_click[0].0.paragraph_text.as_str(),
+            right_click[1].0.paragraph_text.as_str(),
+        ]);
+        assert_eq!(merged_left, merged_right);
+
+        // 3. Disabling auto_stitch returns only the clicked block
+        let no_stitch = page
+            .hit_paragraph_blocks(250.0, 206.0, &cfg, false)
+            .expect("no stitch");
+        assert_eq!(no_stitch.len(), 1);
+        assert_eq!(no_stitch[0].0.column, ColumnSide::Left);
+
+        // 4. Negative: left last line ends with terminal punctuation -> must NOT stitch
+        let mut terminated = lines.clone();
+        terminated[2].text = "研究过分夸大了在小样本中成功复制。".into();
+        let page_term = PageIndex::build(&terminated, 1200, 700, &cfg);
+        assert!(!page_term.can_stitch_cross_column(&cfg));
+        assert_eq!(
+            page_term
+                .hit_paragraph_blocks(250.0, 206.0, &cfg, true)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 5. Negative: right first line has first-line indent -> must NOT stitch
+        let mut indented_right = lines.clone();
+        indented_right[3].bbox.x1 = 708.0; // +48px >= 1.3 * 24px
+        let page_indent = PageIndex::build(&indented_right, 1200, 700, &cfg);
+        assert!(!page_indent.can_stitch_cross_column(&cfg));
+
+        // 6. Negative: right first line is a larger heading -> must NOT stitch
+        let mut heading_right = lines;
+        heading_right[3].bbox.y2 = 140.0; // height = 40px vs body 24px
+        let page_heading = PageIndex::build(&heading_right, 1200, 700, &cfg);
+        assert!(!page_heading.can_stitch_cross_column(&cfg));
+    }
+
+    #[test]
+    fn merge_same_line_fragments_preserves_and_sorts_ocr_words_with_fallback() {
+        let cfg = ClusterConfig::default();
+        let frag_right = OcrLine {
+            text: "发布新版本。".into(),
+            bbox: Rect::new(360.0, 100.0, 504.0, 124.0),
+            score: 0.95,
+            words: vec![
+                OcrWord {
+                    text: "发布".into(),
+                    bbox: Rect::new(360.0, 100.0, 408.0, 124.0),
+                },
+                OcrWord {
+                    text: "新版本。".into(),
+                    bbox: Rect::new(408.0, 100.0, 504.0, 124.0),
+                },
+            ],
+        };
+        // Wordless left fragment should synthesize char/word fallback when merged with word-bearing sibling
+        let frag_left = OcrLine {
+            text: "我们将在".into(),
+            bbox: Rect::new(100.0, 100.0, 220.0, 124.0),
+            score: 0.95,
+            words: Vec::new(),
+        };
+        let frag_mid = OcrLine {
+            text: "2026年".into(),
+            bbox: Rect::new(240.0, 100.0, 340.0, 124.0),
+            score: 0.95,
+            words: vec![
+                OcrWord {
+                    text: "2026".into(),
+                    bbox: Rect::new(240.0, 100.0, 310.0, 124.0),
+                },
+                OcrWord {
+                    text: "年".into(),
+                    bbox: Rect::new(310.0, 100.0, 340.0, 124.0),
+                },
+            ],
+        };
+
+        let merged = merge_same_line_fragments(&[frag_right, frag_left, frag_mid], &cfg);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].text, "我们将在2026年发布新版本。");
+        assert!(merged[0].words.len() >= 7);
+        // Verify strictly non-decreasing x1 order across all merged words
+        for pair in merged[0].words.windows(2) {
+            assert!(pair[0].bbox.x1 <= pair[1].bbox.x1);
+        }
+        assert_eq!(merged[0].words.first().unwrap().text, "我");
+        assert_eq!(merged[0].words.last().unwrap().text, "新版本。");
+    }
+
+    #[test]
+    fn hit_span_supports_single_line_multiline_and_cross_column_with_block_context() {
+        let cfg = ClusterConfig::default();
+
+        // Construct dual-column page with 10 chars per 400px line (40px per char) for exact geometry
+        // Left col x=[80..480], Right col x=[680..1080]
+        let lines = vec![
+            line("左栏首段共有十个汉字", 80.0, 100.0, 480.0, 124.0), // 40px/char
+            line("第二行用来测试跨行划", 80.0, 134.0, 480.0, 158.0),
+            line("选以及自动获取整段。", 80.0, 168.0, 480.0, 192.0),
+            line("左栏末段谈小样本中复", 80.0, 240.0, 480.0, 264.0),
+            line("制原始实验结果之可能", 680.0, 100.0, 1080.0, 124.0),
+            line("性以及其统计学含义。", 680.0, 134.0, 1080.0, 158.0),
+            line("右栏次段另起一段讨论", 720.0, 200.0, 1080.0, 224.0),
+            line("其余话题并就此结束。", 680.0, 234.0, 1080.0, 258.0),
+        ];
+
+        let page = PageIndex::build(&lines, 1200, 700, &cfg);
+        assert!(page.is_dual_column);
+        assert!(page.can_stitch_cross_column(&cfg));
+
+        // 1. Single-line drag: line 0 chars [2..6] -> "首段共有" (x: 160..320), also test reverse drag
+        let single_ltr = page
+            .hit_span(165.0, 112.0, 315.0, 112.0, &cfg, true)
+            .expect("single line span");
+        assert_eq!(single_ltr.focus_text, "首段共有");
+        assert_eq!(single_ltr.focus_rects.len(), 1);
+        assert_eq!(single_ltr.blocks.len(), 1);
+        assert_eq!(single_ltr.blocks[0].0.line_range, (0, 2));
+        assert!(single_ltr.blocks[0].0.paragraph_text.contains("自动获取整段。"));
+
+        let single_rtl = page
+            .hit_span(315.0, 112.0, 165.0, 112.0, &cfg, true)
+            .expect("reverse single line span");
+        assert_eq!(single_rtl.focus_text, "首段共有");
+
+        // 2. Same-column multi-line drag: from line 1 "测试跨行划" (x=280) to line 2 "选以及" (x=200)
+        let multi = page
+            .hit_span(285.0, 146.0, 195.0, 180.0, &cfg, true)
+            .expect("multiline span");
+        assert_eq!(multi.focus_text, "测试跨行划选以及");
+        assert_eq!(multi.focus_rects.len(), 2);
+        assert_eq!(multi.blocks.len(), 1);
+        assert_eq!(multi.blocks[0].0.line_range, (0, 2));
+
+        // 3. Cross-column drag: from left bottom "小样本中复" (x=280, y=252) to right top "制原始实验" (x=880, y=112)
+        let cross = page
+            .hit_span(285.0, 252.0, 875.0, 112.0, &cfg, true)
+            .expect("cross-column span");
+        assert_eq!(cross.focus_text, "小样本中复制原始实验");
+        assert_eq!(cross.focus_rects.len(), 2);
+        assert_eq!(cross.blocks.len(), 2);
+        assert_eq!(cross.blocks[0].0.column, ColumnSide::Left);
+        assert_eq!(cross.blocks[1].0.column, ColumnSide::Right);
+        let full_ctx = compose_blocks_text(&[
+            cross.blocks[0].0.paragraph_text.as_str(),
+            cross.blocks[1].0.paragraph_text.as_str(),
+        ]);
+        assert!(full_ctx.contains("小样本中复制原始实验结果之可能性以及其统计学含义。"));
+
+        // 4. Drag only inside left bottom line with auto_stitch=true -> block_context automatically pulls right first paragraph
+        let single_side_stitched = page
+            .hit_span(285.0, 252.0, 475.0, 252.0, &cfg, true)
+            .expect("left side stitched span");
+        assert_eq!(single_side_stitched.focus_text, "小样本中复");
+        assert_eq!(single_side_stitched.blocks.len(), 2);
+        assert!(single_side_stitched.blocks[1].1);
+
+        // 5. Lookup focus rects for Popover inline selection across lines
+        let rects = page.find_focus_rects_in_blocks(&[(ColumnSide::Left, (0, 2))], "跨行划选以及");
+        assert_eq!(rects.len(), 2);
     }
 }

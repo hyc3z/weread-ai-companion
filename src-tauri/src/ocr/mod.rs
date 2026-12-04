@@ -97,12 +97,91 @@ impl Rect {
     }
 }
 
+/// A single word or character token with its physical bounding box.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OcrWord {
+    pub text: String,
+    pub bbox: Rect,
+}
+
 /// A single line or text fragment recognized by an OCR backend.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OcrLine {
     pub text: String,
     pub bbox: Rect,
     pub score: f32,
+    /// Word- or character-level bounding boxes within this line (left-to-right).
+    #[serde(default)]
+    pub words: Vec<OcrWord>,
+}
+
+impl OcrLine {
+    /// Return word-level bounding boxes for this line, falling back to uniform
+    /// character-proportional splitting when the OCR engine did not supply `words`.
+    pub fn effective_words(&self) -> Vec<OcrWord> {
+        if !self.words.is_empty() {
+            let mut valid: Vec<OcrWord> = self
+                .words
+                .iter()
+                .filter(|w| !w.text.trim().is_empty() && w.bbox.is_valid())
+                .cloned()
+                .collect();
+            if !valid.is_empty() {
+                valid.sort_by(|a, b| a.bbox.x1.total_cmp(&b.bbox.x1));
+                return valid;
+            }
+        }
+        synthesize_char_words(&self.text, self.bbox)
+    }
+}
+
+/// Uniformly split a line's `bbox` into approximate character/word boxes by character count.
+/// Contiguous ASCII alphanumeric runs are kept as single words so `join_ocr_tokens`
+/// round-trips English/numeric tokens without inserting artificial intra-word spaces.
+pub fn synthesize_char_words(text: &str, bbox: Rect) -> Vec<OcrWord> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !bbox.is_valid() {
+        return Vec::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let total = chars.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let step = bbox.width() / total as f64;
+    let mut out = Vec::with_capacity(total);
+    let mut i = 0;
+
+    while i < total {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() {
+            let start = i;
+            while i < total && chars[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let x1 = bbox.x1 + step * start as f64;
+            let x2 = bbox.x1 + step * i as f64;
+            out.push(OcrWord {
+                text: word,
+                bbox: Rect::new(x1, bbox.y1, x2, bbox.y2),
+            });
+        } else {
+            let x1 = bbox.x1 + step * i as f64;
+            let x2 = bbox.x1 + step * (i + 1) as f64;
+            out.push(OcrWord {
+                text: ch.to_string(),
+                bbox: Rect::new(x1, bbox.y1, x2, bbox.y2),
+            });
+            i += 1;
+        }
+    }
+
+    out
 }
 
 /// Raw BGRA8 frame captured from the target window.
@@ -273,5 +352,47 @@ mod tests {
         assert_eq!(scaled.height, 50);
         assert!((sx - 2.0).abs() < 1e-6);
         assert!((sy - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn synthesize_char_words_splits_cjk_uniformly_and_preserves_ascii_words() {
+        let cjk = OcrLine {
+            text: "小样本中".into(),
+            bbox: Rect::new(100.0, 200.0, 200.0, 224.0),
+            score: 0.95,
+            words: Vec::new(),
+        };
+        let words = cjk.effective_words();
+        assert_eq!(words.len(), 4);
+        assert_eq!(words[0].text, "小");
+        assert!((words[0].bbox.x1 - 100.0).abs() < 1e-6);
+        assert!((words[0].bbox.x2 - 125.0).abs() < 1e-6);
+        assert_eq!(words[3].text, "中");
+        assert!((words[3].bbox.x1 - 175.0).abs() < 1e-6);
+        assert!((words[3].bbox.x2 - 200.0).abs() < 1e-6);
+
+        let mixed = OcrLine {
+            text: "使用Tauri 2构建".into(),
+            bbox: Rect::new(0.0, 0.0, 110.0, 24.0),
+            score: 0.95,
+            words: Vec::new(),
+        };
+        let mixed_words = mixed.effective_words();
+        let rejoined = join_ocr_tokens(
+            &mixed_words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(rejoined, "使用Tauri 2构建");
+        assert!(mixed_words.iter().any(|w| w.text == "Tauri"));
+    }
+
+    #[test]
+    fn ocr_line_serde_defaults_missing_words() {
+        let json = r#"{"text":"你好","bbox":{"x1":0,"y1":0,"x2":40,"y2":20},"score":0.9}"#;
+        let line: OcrLine = serde_json::from_str(json).expect("deserialize legacy OcrLine");
+        assert!(line.words.is_empty());
+        assert_eq!(line.effective_words().len(), 2);
     }
 }
