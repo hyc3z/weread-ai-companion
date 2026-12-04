@@ -24,6 +24,36 @@
 
 ## 实施路线
 
-- **Phase 1（取段闭环 MVP）**：全局 `Alt + 点击` 拦截 → WGC 窗口截屏 → 本地 OCR 与双栏段落聚类 → 悬浮窗展示命中段落。
-- **Phase 2（AI 陪读问答）**：接入后端 AI 流式问答、三层上下文（当前段 + 整页 + 近页）、快捷提问芯片与段落高亮覆盖层。
-- **Phase 3（体验增强）**：翻页帧指纹缓存、Pin 贴边伴读栏、附带原图问多模态、问答一键导出 Markdown 读书笔记。
+- **Phase 1（取段闭环 MVP）✅ 已完成**：全局 `Alt + 左键` 防穿透拦截 → Per-Monitor V2 DPI 与 WGC/PrintWindow 防黑屏截屏 → 本地 `Windows.Media.Ocr`（保留 `OcrEngine` Trait 与 RapidOCR 适配口）+ 双栏检测与双向段落聚类 + 同页帧指纹缓存 → 透明鼠标穿透高亮覆盖层（Overlay）+ 防出屏悬浮卡片（Popover）与上下扩行微调。
+- **Phase 2（AI 陪读问答）**：接入后端 AI 流式问答、三层上下文（当前段 + 整页 + 近页）、快捷提问芯片与模型配置。
+- **Phase 3（体验增强）**：接入 RapidOCR（PP-OCRv4 ONNX）模型、附带原图问多模态、问答一键导出 Markdown 读书笔记。
+
+## 本地开发与运行（Windows）
+
+### 环境要求
+- Windows 10/11（需安装简体中文 OCR 语言包，系统默认已带 `zh-Hans-CN`）
+- Node.js 20+、Rust（`x86_64-pc-windows-msvc`）与 Visual Studio C++ Build Tools
+- Microsoft Edge WebView2 Runtime
+
+### 常用命令
+
+```powershell
+# 安装前端依赖
+npm install
+
+# 启动开发模式（启动系统托盘与全局 Alt + 左键监听）
+npm run tauri dev
+
+# 运行 Rust 单元测试（含双栏聚类、防出屏锚点、帧指纹与真实 Windows.Media.Ocr 端到端测试）
+cd src-tauri
+cargo test
+
+# 构建生产版本前端与可执行文件
+npm run tauri build -- --no-bundle
+```
+
+### Phase 1 使用方式
+1. 启动后应用常驻 Windows 系统托盘（右键托盘图标可暂停/启用监听、切换「全部窗口 / 仅阅读器白名单」、打开双栏演示段落或退出）。
+2. 在微信读书（腾讯应用宝电脑版）或任意阅读窗口中，按住 `Alt` 并**左键点击**任意段落（点击事件会被底层钩子拦截，不会误触翻页或弹出微信读书菜单）。
+3. 命中段落会通过透明覆盖层高亮，并在段落旁不遮挡工作区的位置弹出悬浮卡片；支持「上扩一行 / 下扩一行」微调边界、复制/纠错原文、图钉固定（Pin）或按 `Esc` 隐藏。
+
