@@ -1,6 +1,6 @@
 [package]
 name = "weread-ai-companion"
-version = "0.1.1"
+version = "0.2.0"
 description = "Windows desktop AI reading companion for WeRead (Alt + Left Click paragraph extraction)"
 authors = ["hyc3z"]
 edition = "2021"
